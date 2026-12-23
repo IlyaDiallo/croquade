@@ -1,0 +1,5 @@
+/target
+/shots
+*.anim.json
+*.mp4
+*.gif
