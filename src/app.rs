@@ -979,7 +979,7 @@ impl App {
                 .add(egui::TextEdit::singleline(&mut p.title).desired_width(f32::INFINITY))
                 .changed();
             ui.add_space(4.0);
-            if p.still.is_none() { ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
                 ui.label("Plan").on_hover_text("Une note de cadrage pour vous repérer, reprise sous la case et dans la vue planche. Elle ne change pas l’image.");
                 egui::ComboBox::from_id_salt("shot")
                     .width(170.0)
@@ -989,7 +989,7 @@ impl App {
                             changed |= ui.selectable_value(&mut p.shot, k, *s).changed();
                         }
                     });
-            }); }
+            });
             ui.horizontal(|ui| {
                 ui.label("Durée");
                 changed |= ui
@@ -1144,7 +1144,7 @@ impl App {
                     ui.label(
                         RichText::new(format!(
                             "Storyboard · {} · {}",
-                            cases::kind_name(p),
+                            cases::shot_name(p),
                             fmt_secs(p.duration)
                         ))
                         .small()
@@ -1430,7 +1430,7 @@ impl App {
                     ui.label(
                         RichText::new(format!(
                             "{} · {}",
-                            cases::kind_name(p),
+                            cases::shot_name(p),
                             fmt_secs(p.duration)
                         ))
                         .color(TEXT_SOFT),
@@ -3206,6 +3206,7 @@ impl App {
                     }
                     if o.link.is_none(){ui.add(egui::Slider::new(&mut o.roundness,0.0..=1.).text("Galbe"));}
                     parts::parts_of(ui,&mut o);
+                    digits::hands_of(ui,&mut o);
                 } else {
                 if t.is_studio() || t.id == "tete" {
                     let s = &mut o.style;
@@ -3476,7 +3477,10 @@ impl App {
                                 .small()
                                 .color(Color32::from_gray(90)),
                             );
-                            for (bi, name) in o.joint_names() {
+                            // The fingers have their own slider above, and each bone is here at the end.
+                            let finger=|j:usize|o.link.is_none()&&o.anatomy.free()&&crate::anatomy::unslot(j).and_then(|b|o.anatomy.bones.get(b.0)).is_some_and(|b|b.fold.is_some());
+                            let (fingers,limbs):(Vec<_>,Vec<_>)=o.joint_names().into_iter().partition(|j|finger(j.0));
+                            let show=|ui:&mut Ui,o:&mut Object3D,list:Vec<(usize,String)>|for (bi, name) in list {
                                 egui::CollapsingHeader::new(name)
                                     .id_salt(("bone", bi))
                                     .show(ui, |ui| {
@@ -3491,7 +3495,9 @@ impl App {
                                             o.set_joint(bi, j);
                                         }
                                     });
-                            }
+                            };
+                            show(ui,&mut o,limbs);
+                            if !fingers.is_empty(){egui::CollapsingHeader::new("Doigts, os par os").id_salt("fingers").show(ui,|ui|show(ui,&mut o,fingers));}
                             if ui.button("Remettre toute la pose à zéro").clicked() {
                                 o.joints = vec![[0.0; 3]; t.bones.len()];
                             }
@@ -3960,7 +3966,7 @@ impl App {
             self.show_guide=false;self.tool=Tool::Scene;
         }
     }
-    /// For the preview picture: flat screens among the cases.
+    /// For the preview picture: colours and images on the surface of the cases.
     pub fn show_cases(&mut self,view:&str){
         use crate::still::{Picture,Still};
         let photo=image::RgbaImage::from_fn(600,600,|x,y|{
@@ -3968,7 +3974,7 @@ impl App {
             image::Rgba(if d<120.{[250,214,110,255]}else if y>430{[70,(120+x/8) as u8,90,255]}else{[(y/3) as u8+60,90,(200-y/5) as u8,255]})
         });
         let mut title=Panel::new(1);
-        title.title="Titre".into();title.still=Some(Still::plain());title.camera.ground_line=false;
+        title.title="Titre".into();title.still=Some(Still{color:[126,176,214],..Still::blank()});title.camera.ground_line=false;
         for k in 0..3{title.sketch.strokes.push(Stroke{pts:(0..=40).map(|i|[260.+i as f32*11.,220.+k as f32*50.+16.*(i as f32*0.6+k as f32).sin()]).collect(),color:[255;4],width:14.});}
         let mut card=Panel::new(3);
         card.title="Coucher de soleil".into();card.camera.ground_line=false;
@@ -3978,6 +3984,8 @@ impl App {
         self.renumber();
         self.tool=Tool::Pen;
         self.sel_panel=if view=="fixe"{0}else{2};
+        // Half seen, over a colour.
+        if view=="voile"{if let Some(s)=&mut self.project.panels[2].still{s.color=[250,190,120];s.alpha=0.6;s.picture_alpha=0.5;}}
         if view=="planche"{self.sb_view=SbView::Sheet;}
     }
     /// For the preview picture: a walk placed by hand, one image per case.
@@ -4402,7 +4410,7 @@ fn draw_fit(p:&Painter,off:Pos2,s:f32,strokes:&[Stroke]){
         if pts.len() == 1 {
             p.circle_filled(pts[0], (st.width * s * 0.5).max(0.5), col);
         } else {
-            p.line(pts, egui::Stroke::new((st.width*s).clamp(0.65,80.), col));
+            p.line(pts, egui::Stroke::new((st.width*s).max(0.65), col));
         }
     }
     flats.flush(p);
@@ -4614,6 +4622,16 @@ mod cases_tests;
 mod removal;
 #[path="skeleton_ui.rs"]
 mod skeleton_ui;
+#[path="digits.rs"]
+mod digits;
+#[path="eyes.rs"]
+mod eyes;
+#[cfg(test)]
+#[path="eyes_tests.rs"]
+mod eyes_tests;
+#[cfg(test)]
+#[path="digits_tests.rs"]
+mod digits_tests;
 #[cfg(test)]
 #[path="skeleton_tests.rs"]
 mod skeleton_tests;
@@ -4664,6 +4682,8 @@ struct SketchPad {
     sound:u8,
     desk:mouth_ui::Desk,
     bench:skeleton_ui::Bench,
+    /// Fingers to add at the end of a limb.
+    digits:digits::Digits,
     /// Middle and scale of a sketch when its colours were laid.
     frame:Option<[f32;3]>,
     pen:u8,
@@ -4675,6 +4695,8 @@ struct SketchPad {
     inside:bool,
     /// Paints the other side of the body too.
     both:bool,
+    /// How close each view is.
+    eyes:eyes::Eyes,
     live:Option<Live>,
     ring:f32,
     flat_view:Option<(std::rc::Rc<crate::paint::View>,[f32;4])>,
@@ -4725,7 +4747,7 @@ impl SketchPad{
     }
     fn blank()->Self{
         Self{doc:0,side:None,once:(0,[false;2]),twins:vec![],fold:false,folded:false,trial:vec![],part:0,pull:None,above:None,refs:Default::default(),stored:None,waiting:None,full_again:false,cut:None,cut_end:[0.;2],wheel_at:-9.,motif:None,naming:None,removal:Default::default(),
-            paint:Default::default(),mouth:None,sound:0,desk:Default::default(),bench:Default::default(),frame:None,pen:0,pen_size:24.,tint:[240,140,40,255],empty:false,inside:true,both:false,live:None,ring:0.,flat_view:None,
+            paint:Default::default(),mouth:None,sound:0,desk:Default::default(),bench:Default::default(),digits:Default::default(),frame:None,pen:0,pen_size:24.,tint:[240,140,40,255],empty:false,inside:true,both:false,eyes:Default::default(),live:None,ring:0.,flat_view:None,
             link:None,base:None,picked:None,grab:None,push_radius:28.,symmetric:true,together:true,bones:true,test_bone:None,test_bend:0.,
             anatomy:Default::default(),tool:0,tube_radius:6.,moving:None,test_turn:0.,test_nod:0.,name:String::new(),brush:0,wire:false,views:Default::default(),undo:vec![],redo:vec![],tab:0,angle:-0.68,pitch:0.,
             depth:1.,zones:[0.;3],guide:true,strength:1.,roundness:0.65,editing:None,preview:None,
@@ -4735,7 +4757,7 @@ impl SketchPad{
         Draft{doc:self.doc,name:self.name.clone(),side:self.side.clone(),refs:self.refs.clone(),paint:self.paint.clone(),mouth:self.mouth.clone(),frame:self.frame,views:self.views.clone(),anatomy:self.anatomy.clone(),link:self.link.clone(),base:self.base.clone(),editing:self.editing}
     }
     fn restore(&mut self,d:Draft){
-        if d.doc!=self.doc{self.doc=d.doc;self.name=d.name;self.waiting=None;}
+        if d.doc!=self.doc{self.doc=d.doc;self.name=d.name;self.waiting=None;self.eyes.at=Default::default();}
         let seen=self.refs.each_ref().map(|r|r.as_ref().map(|r|r.opacity));
         self.refs=d.refs;self.side=d.side;
         for (r,o) in self.refs.iter_mut().zip(seen){if let (Some(r),Some(o))=(r,o){r.opacity=o;}}
@@ -4759,7 +4781,17 @@ impl SketchPad{
             if self.side.is_none(){for b in &mut a.bones{b.both=false;}}
             a
         }
-        else if self.side.is_some(){Anatomy::profile(kind)}else{Anatomy::preset(kind)}
+        else if self.side.is_some(){let mut a=Anatomy::profile(kind);self.seat_tail(&mut a);a}else{Anatomy::preset(kind)}
+    }
+    /// The bones of the tail go along the one that is drawn, if there is one.
+    fn seat_tail(&self,a:&mut crate::anatomy::Anatomy){
+        if a.kind!=2||a.free(){return}
+        let Some(mut o)=crate::sketch::fit(&self.views[0]) else{return};
+        o.side=self.side.clone();o.anatomy=a.normalized(&self.views[0]);
+        let Some(t)=crate::solid::profile::tail(&o) else{return};
+        let [l,t0,r,b]=crate::sketch::bounds(&self.views[0]);
+        let (x,y,k)=((l+r)*0.5,(t0+b)*0.5,(b-t0)/7.65);
+        a.set_tail(t.map(|p|[x+p[0]*k,y-p[1]*k]));
     }
     /// Limbs that the profile shows once stand for both sides: no joint of their own.
     fn once(&mut self)->[bool;2]{
@@ -4785,7 +4817,7 @@ impl SketchPad{
         if self.link.is_some()||on==self.side.is_some(){return}
         self.checkpoint();
         // A drawing already made for the other view becomes the main one.
-        if !self.views[1].is_empty(){self.views.swap(0,1);self.refs.swap(0,1);self.tab=1-self.tab.min(1);}
+        if !self.views[1].is_empty(){self.views.swap(0,1);self.refs.swap(0,1);self.eyes.at.swap(0,1);self.tab=1-self.tab.min(1);}
         let painted=!self.paint.is_empty();
         let parted=self.piece().is_some();
         let spoke=self.mouth.take().is_some();
@@ -4802,6 +4834,7 @@ impl SketchPad{
     fn renew(&mut self){
         self.doc=self.undo.iter().chain(&self.redo).map(|d|d.doc).fold(self.doc,u32::max)+1;
         self.refs=Default::default();self.stored=None;self.waiting=None;self.motif=None;self.cut=None;
+        self.eyes.at=Default::default();
     }
     /// The model with the settings of its volume.
     fn finished(&mut self)->Result<Object3D,String>{
@@ -4821,11 +4854,8 @@ impl SketchPad{
         self.message=done.unwrap_or_else(|e|e);
     }
     /// A sample becomes an object of the person's own, under the name they chose.
-    fn create(&mut self,what:Sample,name:&str){
-        match what{
-            Sample::Model(t)=>if !self.open(&Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[40,43,56,255]),None){return},
-            Sample::Sheet(k)=>self.start_sheet(k),
-        }
+    fn create(&mut self,sheet:usize,name:&str){
+        self.start_sheet(sheet);
         self.name=name.trim().to_owned();
         self.save();
         self.undo.clear();self.redo.clear();
@@ -4889,6 +4919,8 @@ impl SketchPad{
         }
         let at=self.link.as_ref().map(|l|{let c=l.sheet(0,[0.,0.]);[c[0],c[1],l.scale]}).or(self.frame);
         self.mouth=o.mouth.as_ref().zip(at).map(|(m,at)|m.to_page(at));self.sound=0;
+        // Four-legged models from before had no bones in their tail.
+        if self.link.is_none()&&self.side.is_some()&&self.anatomy.tail().is_none(){let mut a=self.anatomy.clone();self.seat_tail(&mut a);self.anatomy=a;}
         self.picked=None;self.preview=None;self.tab=0;self.tool=MODIFY;
         true
     }
@@ -5340,13 +5372,12 @@ impl SketchPad{
     }
     /// The skeleton of a sketch; a limb drawn once has only its near joints.
     fn draw_anatomy(&mut self,painter:&Painter,pos:&dyn Fn([f32;2])->Pos2){
-        use crate::anatomy::{END,LINKS};
         if !self.anatomy.active()||self.tab!=0||!self.bones&&self.tool!=2{return}
         if self.anatomy.free(){return self.draw_bones(painter,pos)}
         let once=self.once();
         let own_joint=|once:[bool;2],i:usize|own_joint(once,i)&&!self.spare_joint(i);
         let guide=if self.tool==2||self.views[0].is_empty(){Color32::from_rgb(79,142,201)}else{Color32::from_rgb(125,172,216)};
-        for (a,b) in END.into_iter().enumerate().chain(LINKS).filter(|l|own_joint(once,l.0)&&own_joint(once,l.1)){
+        for (a,b) in self.anatomy.segments().into_iter().filter(|l|own_joint(once,l.0)&&own_joint(once,l.1)){
             painter.line_segment([pos(self.anatomy.points[a]),pos(self.anatomy.points[b])],egui::Stroke::new(1.7,guide));
         }
         let r=if self.tool==2{6.}else{4.};
@@ -5367,7 +5398,7 @@ impl SketchPad{
         let text=if self.link.is_some()||self.tab!=0{return}
             else if self.tool==PAINT&&self.views[0].is_empty(){"Les brosses colorient une forme déjà dessinée.\nDessinez d’abord l’animal ou le personnage avec « Contour » ou « Tube »."}
             else if self.side.is_none()||self.tool==2||self.tool==PAINT{return}
-            else if self.views[0].is_empty()&&kind==2{"Dessinez autour du squelette, nez à droite : avec « Contour », le corps et la tête,\npuis avec « Tube », une patte avant et une patte arrière, en suivant les traits bleus.\nLes deux autres pattes et l’autre œil se font tout seuls."}
+            else if self.views[0].is_empty()&&kind==2{"Dessinez autour du squelette, nez à droite : avec « Contour », le corps et la tête,\npuis avec « Tube », la queue, une patte avant et une patte arrière, en suivant les traits bleus.\nLes deux autres pattes et l’autre œil se font tout seuls."}
             else if self.views[0].is_empty(){"Dessinez le profil, nez à droite. Un membre, une oreille ou un œil se dessine une seule fois."}
             else if !self.twins.is_empty(){"En gris : l’autre flanc, ajouté par symétrie."}
             else{return};
@@ -5378,8 +5409,9 @@ impl SketchPad{
         let (r,resp)=ui.allocate_exact_size(size,if self.tool>=MODIFY{Sense::click_and_drag()}else{Sense::drag()});
         let painter=ui.painter_at(r);
         painter.rect_filled(r,0.,Color32::WHITE);
+        let resp=self.look(ui,resp,r,self.tab.min(1),true);
         let s=(r.height()-20.)/320.;
-        let origin=r.center()-Vec2::new(150.,160.)*s;
+        let (origin,s)=self.eyes.at[self.tab.min(1)].seen(r,(r.center()-Vec2::new(150.,160.)*s,s));
         let pos=|p:[f32;2]|origin+Vec2::new(p[0],p[1])*s;
         self.receive_image(ui.ctx());
         if let Some(i)=&self.refs[self.tab]{i.show(&painter,&pos,if self.tool==CUT{1.}else{i.opacity});}
@@ -5395,7 +5427,7 @@ impl SketchPad{
                 let y=pos([0.,y]).y;
                 painter.hline(r.x_range(),y,egui::Stroke::new(1.,blue));
             }
-            painter.vline(r.center().x,r.y_range(),egui::Stroke::new(1.,blue));
+            painter.vline(pos([150.,0.]).x,r.y_range(),egui::Stroke::new(1.,blue));
             if self.tab==1 && self.link.is_none() {
                 for line in &self.views[0]{
                     painter.line(line.iter().copied().map(pos).collect(),egui::Stroke::new(1.6,blue));
@@ -5416,7 +5448,7 @@ impl SketchPad{
                     let to=|p:Pos2|{let q=(p-origin)/s;[(q.x-bx)/ax,(q.y-by)/ay]};
                     self.brush_input(ui,&resp,&view,&to,ax.abs()*s);
                 }
-                let mut colours=view.render_at(&self.paint,320.);
+                let mut colours=view.render_at(&self.paint,320.,self.eyes.at[self.tab.min(1)].zoom);
                 for st in &mut colours{
                     st.width*=ax.abs();
                     for p in &mut st.pts{*p=[p[0]*ax+bx,p[1]*ay+by];}
@@ -5493,7 +5525,7 @@ impl SketchPad{
             return
         }
         if self.tool==HOOK{
-            self.hook_input(ui,&resp,&|p|{let q=(p-origin)/s;[q.x,q.y]});
+            self.hook_input(ui,&resp,&|p|{let q=(p-origin)/s;[q.x,q.y]},14./self.eyes.at[0].zoom);
             for line in &self.views[0]{painter.line(line.iter().copied().map(pos).collect(),egui::Stroke::new(1.8,Color32::from_gray(120)));}
             self.draw_hooks(&painter,&pos);
             resp.on_hover_cursor(if self.pull.is_some(){egui::CursorIcon::Grabbing}else{egui::CursorIcon::Grab});
@@ -5567,6 +5599,9 @@ impl SketchPad{
     fn show_volume(&mut self,ui:&mut Ui){
         let painting=self.tool==PAINT;
         let (r,resp)=ui.allocate_exact_size(ui.available_size(),Sense::click_and_drag());
+        // While painting, the right button turns the model.
+        let resp=self.look(ui,resp,r,eyes::VOLUME,!painting);
+        let eye=self.eyes.at[eyes::VOLUME];
         if resp.dragged()&&(!painting||!resp.dragged_by(egui::PointerButton::Primary)){
             self.angle+=resp.drag_delta().x*0.012;
             self.pitch=(self.pitch+resp.drag_delta().y*0.012).clamp(-1.5,1.5);
@@ -5584,7 +5619,7 @@ impl SketchPad{
             for (i,j) in self.trial.iter().enumerate().filter(|v|*v.1!=[0.;3]){o.set_joint(i,*j);}
             let test=[self.test_turn,self.test_nod,self.test_bend];
             // The wings of a bird are on its arms: the other sliders hold them already.
-            if let Some(h)=joint.filter(|h|test!=[0.;3]||!pieces::WINGS.contains(h)){o.set_joint(h,test);}
+            if let Some(h)=joint.filter(|h|test!=[0.;3]||!pieces::WINGS.contains(h)&&self.trial.get(*h).is_none_or(|j|*j==[0.;3])){o.set_joint(h,test);}
             o.brush=self.brush;
             o.model_name=self.name.trim().to_owned();
             let cam=obj3d::Camera::default();
@@ -5597,21 +5632,26 @@ impl SketchPad{
             if painting&&shown.link.is_none()&&shown.mouth.as_ref().is_some_and(|m|m.jaw){shown.face.mouth_open=shown.mouth.as_ref().map_or(0.,|m|m.still());}
             // Lines and colours apart: only the colours change while painting.
             shown.paint.clear();
-            let lines=if self.wire{crate::ink::render_view(&shown,&cam,true)}else{obj3d::strokes(std::slice::from_ref(&shown),&cam).to_vec()};
+            let mut lines=if self.wire{crate::ink::render_view(&shown,&cam,true)}else{obj3d::strokes(std::slice::from_ref(&shown),&cam).to_vec()};
             let bones=if self.bones{shown.skeleton_lines(&cam)}else{vec![]};
-            let width=shown.width;
-            if let Some((off,s))=fit_in(r.shrink(30.),&lines){
+            // The same pen, closer.
+            let thin=eye.zoom.powf(-0.8);
+            let width=shown.width*thin;
+            // Room for the buttons at the bottom.
+            if let Some(fit)=fit_in(Rect::from_min_max(r.min+Vec2::splat(30.),r.max-Vec2::new(30.,62.)),&lines){
+                let (off,s)=eye.seen(r,fit);
+                for l in lines.iter_mut().filter(|l|l.width>0.&&l.color==shown.color){l.width*=thin;}
                 if painting||!self.paint.is_empty(){
                     if let Some(view)=crate::paint::view(&shown,&cam){
                         if painting{self.brush_input(ui,&resp,&view,&|p|{let q=(p-off)/s;[q.x,q.y]},s);}
-                        draw_fit(&ui.painter_at(r),off,s,&view.render_at(&crate::mouth::colours(&shown,&self.paint),320.));
+                        draw_fit(&ui.painter_at(r),off,s,&view.render_at(&crate::mouth::colours(&shown,&self.paint),320.,eye.zoom));
                     }
                 }
                 let painter=ui.painter_at(r);
                 draw_fit(&painter,off,s,&lines);
                 let blue=[79,142,201,255];
                 draw_fit(&painter,off,s,&bones.iter().map(|l|Stroke{pts:l.to_vec(),color:blue,width:width*0.9})
-                    .chain(bones.iter().map(|l|Stroke{pts:vec![l[1]],color:blue,width:width*3.2})).collect::<Vec<_>>());
+                    .chain(bones.iter().map(|l|Stroke{pts:vec![l[1]],color:blue,width:(width*3.2).min(crate::solid::dist(l[0],l[1])*0.55).max(width*1.3)})).collect::<Vec<_>>());
                 self.brush_ring(ui,&resp);
             }
             if let Some(o)=&mut self.preview{if o.paint!=self.paint{o.paint=self.paint.clone();}}
@@ -5705,7 +5745,7 @@ fn gallery(ui:&mut Ui,pad:&mut SketchPad){
         };
         let own=crate::library::own();
         let mut mine=None;
-        let mut sample:Option<(Sample,&str)>=None;
+        let mut sample:Option<(usize,&str)>=None;
         ui.heading("Mes objets");
         if own.is_empty(){ui.label(RichText::new("Rien pour l’instant : partez d’une feuille blanche ou d’un modèle d’exemple.").color(TEXT_SOFT));}
         pad.removal.line(ui);
@@ -5726,10 +5766,12 @@ fn gallery(ui:&mut Ui,pad:&mut SketchPad){
         ui.heading("Modèles d’exemple");
         ui.label(RichText::new("Choisissez-en un et donnez-lui un nom : il devient un de vos objets. L’exemple reste intact.").color(TEXT_SOFT));
         let sheets=sheets();
-        ui.horizontal_wrapped(|ui|for name in ["Chat","Oiseau","Mannequin","Automate"]{
-            if let Some(k)=sheets.iter().position(|s|s.0==name){
-                if card(ui,name,&sketch(&sheets[k].1[0]),false).0{sample=Some((Sample::Sheet(k),name));}
-            }else if let Some(t)=obj3d::find("studio_adulte"){if card(ui,name,&small(t),false).0{sample=Some((Sample::Model(t),name));}}
+        ui.horizontal_wrapped(|ui|for name in ["Chat","Oiseau","Automate"]{
+            let Some(k)=sheets.iter().position(|s|s.0==name) else{continue};
+            let mut lines=sheets[k].1[0].clone();
+            // Its mouth is not a line of the drawing.
+            if name=="Chat"{lines.push(crate::anatomy::cat().2);}
+            if card(ui,name,&sketch(&lines),false).0{sample=Some((k,name));}
         });
         if let Some(t)=mine{
             pad.open(&Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[40,43,56,255]),None);
@@ -5737,22 +5779,19 @@ fn gallery(ui:&mut Ui,pad:&mut SketchPad){
             if pad.name.is_empty(){pad.name=t.name.into();}
             pad.find_images(ui.ctx());
         }
-        if let Some((what,name))=sample{pad.naming=Some(Naming{what,name:crate::library::free_name(name),fresh:true});}
+        if let Some((sheet,name))=sample{pad.naming=Some(Naming{sheet,name:crate::library::free_name(name),fresh:true});}
     });
     name_window(ui.ctx(),pad);
     pad.removal.window(ui.ctx());
 }
 
-/// A sample to start from: a model that comes with the app, or a drawing.
-#[derive(Clone,Copy)]
-enum Sample{Model(&'static Template),Sheet(usize)}
-/// The name being given to an object taken from a sample.
-struct Naming{what:Sample,name:String,fresh:bool}
+/// The name being given to an object taken from a sample sheet.
+struct Naming{sheet:usize,name:String,fresh:bool}
 /// Drawings to start from: name, views, skeleton, and whether the first view is the profile.
 /// Only some of them are shown; the others serve the checks.
 fn sheets()->Vec<(&'static str,[crate::sketch::Lines;2],usize,bool)>{
     vec![
-        ("Chat",[crate::anatomy::quadruped(),vec![]],2,true),
+        ("Chat",crate::anatomy::cat().0,2,true),
         ("Oiseau",[parts::bird().0,vec![]],3,true),
         ("Chouette",crate::sketch::owl(),3,false),
         ("Automate",[crate::anatomy::lantern(),vec![]],1,false),
@@ -5784,7 +5823,7 @@ fn name_window(ctx:&egui::Context,pad:&mut SketchPad){
         });
         go|=good&&ui.input(|i|i.key_pressed(Key::Enter));
     });
-    if go{pad.create(n.what,&n.name);}
+    if go{pad.create(n.sheet,&n.name);}
     else if !stop&&!shown.should_close(){pad.naming=Some(n);}
 }
 
@@ -5811,6 +5850,8 @@ impl App {
             // An empty page with its skeleton, then the same with each leg drawn once.
             Some("animal")=>Some(("",[vec![],vec![]],2,true)),
             Some("gueule")=>Some(("",[crate::mouth::croc(),vec![]],2,true)),
+            Some("humain")=>Some(("",[vec![],vec![]],1,false)),
+            Some("humain-profil")=>Some(("",[vec![],vec![]],1,true)),
             Some("insecte")=>Some(("",[vec![],vec![]],4,true)),
             Some("fourmi")=>Some(("",[crate::anatomy::ant(),vec![]],4,true)),
             Some("animal-dessin")=>{let l=crate::anatomy::quadruped();Some(("",[[0,1,2,4,6,7].map(|i|l[i].clone()).to_vec(),vec![]],2,true))}
@@ -5829,7 +5870,13 @@ impl App {
         }
         // A skeleton made by hand: the main bone, then a neck and a leg pulled from it.
         if id==Some("squelette"){pad.show_own();pad.tab=0;}
+        // The robot with a hand that has fingers.
+        if id==Some("doigts"){pad.show_hand();if tab==2{pad.generate();}else{pad.tab=0;}}
         self.pad=Some(pad);
+    }
+    /// Looks closer at the workshop, at one place of the view (used by the checks).
+    pub fn look_closer(&mut self,zoom:f32,x:f32,y:f32){
+        if let Some(p)=&mut self.pad{p.eyes.at=[eyes::Eye{zoom,shift:Vec2::new(x,y)};5];}
     }
     /// Puts a picture under the drawing, takes a pattern from its middle and lays it on the
     /// largest shape (used by the checks).
@@ -6017,6 +6064,7 @@ impl App {
                     ui.separator();
                     ui.checkbox(&mut pad.wire,"Voir le maillage");
                     parts::try_parts(ui,&mut pad);
+                    digits::try_hands(ui,&mut pad);
                     mouth_ui::try_mouth(ui,&mut pad);
                     let bones=pad.preview.as_ref().map_or(vec![],|o|o.joint_names());
                     if !bones.is_empty()&&(pad.side.is_none()||pad.anatomy.active()){
@@ -6075,7 +6123,12 @@ impl App {
         });
         let gap=if pad.tab==GALLERY{18}else{0};
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(gap)).show(ui,|ui|{
-            if pad.tab==GALLERY{gallery(ui,&mut pad);}else if pad.tab==APART{pad.draw_part(ui);}else if pad.tab==MOUTH{pad.draw_mouth_sheet(ui);}else if pad.tab==2{pad.show_volume(ui);}else{pad.draw(ui);}
+            if pad.tab==GALLERY{gallery(ui,&mut pad);}else if pad.tab==MOUTH{pad.draw_mouth_sheet(ui);}else{
+                let r=ui.available_rect_before_wrap();
+                let which=if pad.tab==APART{eyes::PART}else if pad.tab==2{eyes::VOLUME}else{pad.tab};
+                if pad.tab==APART{pad.draw_part(ui);}else if pad.tab==2{pad.show_volume(ui);}else{pad.draw(ui);}
+                pad.eye_bar(ui,r,which);
+            }
         });
         if !close&&!apply{self.pad=Some(pad);return}
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(pad.original_fullscreen));
@@ -6207,7 +6260,7 @@ fn paint_panel(ui:&mut Ui,pad:&mut SketchPad){
     else if pad.pen!=ERASE{ui.checkbox(&mut pad.inside,"Rester dans la forme").on_hover_text("La couleur ne déborde pas sur les formes voisines");}
     let side=pad.sideways();
     ui.checkbox(&mut pad.both,if side{"Peindre aussi l’autre flanc"}else{"Symétrie gauche / droite"});
-    ui.small(if volume{"Peignez avec le bouton gauche. Glissez avec le bouton droit pour tourner le modèle."}
+    ui.small(if volume{"Peignez avec le bouton gauche. Glissez avec le bouton droit pour tourner le modèle, avec la molette enfoncée pour le déplacer."}
         else{"Peignez directement sur le dessin : la couleur suit le modèle en 3D."});
     if ui.add_enabled(!pad.paint.is_empty(),egui::Button::new("Effacer toute la peinture")).clicked(){pad.checkpoint();pad.paint.wash();}
 }

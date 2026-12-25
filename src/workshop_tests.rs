@@ -28,7 +28,7 @@ fn a_sample_becomes_an_object_with_a_name(){
     let mut app=app();
     app.tool=Tool::Object;
     let mut s=Screen::new(&mut app);
-    let rex="Mannequin";
+    let rex="Chat";
     // The samples are not on the main screen.
     assert!(at(&s,rex).is_none(),"a sample is on the main screen");
     s.click(&mut app,"Atelier d'objets");
@@ -40,7 +40,7 @@ fn a_sample_becomes_an_object_with_a_name(){
     s.play(&mut app,vec![]);
     s.click(&mut app,"Créer l’objet");
     let pad=app.pad.as_ref().unwrap();
-    assert_eq!((pad.name.as_str(),pad.tab,pad.link.is_some()),("Mon rex à moi",0,true),"{}",pad.message);
+    assert_eq!((pad.name.as_str(),pad.tab,pad.mouth.is_some()),("Mon rex à moi",0,true),"{}",pad.message);
     assert!(pad.message.starts_with('«'),"{}",pad.message);
     assert!(crate::library::own().iter().any(|t|t.name=="Mon rex à moi"));
     s.click(&mut app,"Fermer");
@@ -75,7 +75,9 @@ fn the_profile_can_come_first(){
     pad.views[0]=side.clone();
     s.click(&mut app,"Quadrupède");
     let pad=app.pad.as_mut().unwrap();
-    assert_eq!(pad.anatomy,crate::anatomy::Anatomy::profile(2));
+    // The skeleton of the menu, its tail along the one that is drawn.
+    let menu=crate::anatomy::Anatomy::profile(2);
+    assert!(pad.anatomy.kind==2&&pad.anatomy.points[..21]==menu.points[..21]&&pad.anatomy.points.len()==menu.points.len());
     assert_eq!(pad.once(),[true;2],"each leg was drawn once");
     // The volume has both eyes and four legs.
     s.click(&mut app,"Calculer la 3D");
@@ -259,9 +261,9 @@ fn an_animal_is_drawn_around_its_skeleton(){
     // The white middles of the joints: only the near legs, whatever the tool.
     let joints=|s:&Screen|s.shapes.iter().filter(|(_,x)|matches!(x,egui::Shape::Circle(c) if c.fill==Color32::WHITE&&c.radius==4.)).count();
     {let p=app.pad.as_ref().unwrap();assert!(p.tab==0&&p.anatomy.kind==2&&p.side.is_some(),"tab {} kind {}",p.tab,p.anatomy.kind);}
-    assert_eq!(joints(&s),13);
+    assert_eq!(joints(&s),17);
     s.click(&mut app,"Feutre");
-    assert_eq!(joints(&s),13,"the skeleton stays with a brush in hand");
+    assert_eq!(joints(&s),17,"the skeleton stays with a brush in hand");
     assert!(s.texts.iter().any(|t|t.0.starts_with("Les brosses colorient")));
     // Traced in a single gesture around it, in a window of ordinary shape.
     s.click(&mut app,"Contour");

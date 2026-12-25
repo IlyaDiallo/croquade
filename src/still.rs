@@ -1,4 +1,4 @@
-//! A flat screen under the drawing of a case: a sheet of colour, with or without an image.
+//! The surface of a case, under its drawing: a colour and an image, each more or less see-through.
 //! The image is kept inside the project, so that nothing is lost when its file moves.
 use crate::model::{CANVAS_H, CANVAS_W};
 use image::{Rgba, RgbaImage};
@@ -14,18 +14,27 @@ const HEAVY: usize = 1_500_000;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Still {
     pub color: [u8; 3],
+    /// From 0, the white of the paper, to 1.
+    #[serde(default = "full", skip_serializing_if = "is_full")]
+    pub alpha: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    /// The same for the image, over the colour.
+    #[serde(default = "full", skip_serializing_if = "is_full")]
+    pub picture_alpha: f32,
     /// The image covers the whole screen, even if its edges are cut.
     #[serde(default)]
     pub fill: bool,
 }
+fn full() -> f32 { 1. }
+fn is_full(v: &f32) -> bool { *v == 1. }
 impl Still {
-    pub fn plain() -> Self {
-        Self { color: [126, 176, 214], picture: None, fill: false }
+    /// White paper: what a case has when nothing was chosen.
+    pub fn blank() -> Self {
+        Self { color: [255; 3], alpha: 1., picture: None, picture_alpha: 1., fill: false }
     }
     pub fn image(picture: Picture) -> Self {
-        Self { color: [0; 3], picture: Some(picture), fill: false }
+        Self { color: [0; 3], picture: Some(picture), ..Self::blank() }
     }
     /// Where the image goes on a screen of size 1 × 1, and the part of it that is seen:
     /// left, top, right, bottom.
@@ -37,9 +46,13 @@ impl Still {
     }
     /// Lays it on a part of a picture.
     pub fn lay(&self, to: &mut RgbaImage, [x, y, w, h]: [u32; 4]) {
-        let [r, g, b] = self.color;
+        let a = self.alpha.clamp(0., 1.);
         for j in y..(y + h).min(to.height()) {
-            for i in x..(x + w).min(to.width()) { to.put_pixel(i, j, Rgba([r, g, b, 255])); }
+            for i in x..(x + w).min(to.width()) {
+                let p = to.get_pixel_mut(i, j);
+                let mix = |k: usize| (self.color[k] as f32 * a + p.0[k] as f32 * (1. - a)).round() as u8;
+                *p = Rgba([mix(0), mix(1), mix(2), 255]);
+            }
         }
         let Some(p) = &self.picture else { return };
         let img = p.pixels();
@@ -48,7 +61,10 @@ impl Still {
         let (l, t) = (on(src[0], img.width()), on(src[1], img.height()));
         let part = image::imageops::crop_imm(img, l, t, (on(src[2], img.width()) - l).max(1), (on(src[3], img.height()) - t).max(1)).to_image();
         let (l, t) = (on(dst[0], w), on(dst[1], h));
-        let part = image::imageops::resize(&part, (on(dst[2], w) - l).max(1), (on(dst[3], h) - t).max(1), image::imageops::FilterType::Triangle);
+        let mut part = image::imageops::resize(&part, (on(dst[2], w) - l).max(1), (on(dst[3], h) - t).max(1), image::imageops::FilterType::Triangle);
+        if self.picture_alpha < 1. {
+            for p in part.pixels_mut() { p.0[3] = (p.0[3] as f32 * self.picture_alpha.max(0.)).round() as u8; }
+        }
         image::imageops::overlay(to, &part, (x + l) as i64, (y + t) as i64);
     }
 }

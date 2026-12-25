@@ -136,7 +136,7 @@ pub struct Panel {
     /// The colour the scene comes out of, and the one it goes into.
     #[serde(default, skip_serializing_if = "plain")]
     pub fades: [Option<crate::haze::Dissolve>; 2],
-    /// A flat screen under everything else.
+    /// Its surface, under everything else; white paper without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<crate::still::Still>,
 }

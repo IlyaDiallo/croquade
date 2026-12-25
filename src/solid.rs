@@ -17,8 +17,33 @@ pub mod profile;
 pub mod pieces;
 pub(crate) type P2=[f32;2];
 /// Bones that carry a volume, one bit for each joint.
-pub type Mask=u128;
-const ALL:Mask=0xffff;
+/// Which joints carry a volume.
+#[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Default,Debug)]
+pub struct Mask([u128;3]);
+impl Mask{
+    /// From the first joints, as bits.
+    pub const fn low(v:u128)->Self{Self([v,0,0])}
+    pub fn bit(j:usize)->Self{let mut m=Self::default();m.0[j/128]=1<<(j%128);m}
+    pub fn has(&self,j:usize)->bool{self.0[j/128]>>(j%128)&1==1}
+    pub fn is_empty(&self)->bool{*self==Self::default()}
+    pub fn meets(&self,o:Self)->bool{!(*self&o).is_empty()}
+    pub fn joints(self)->impl Iterator<Item=usize>{
+        self.0.into_iter().enumerate().flat_map(|(k,v)|{let mut v=v;std::iter::from_fn(move||{
+            if v==0{return None}
+            let j=v.trailing_zeros() as usize;v&=v-1;Some(k*128+j)
+        })})
+    }
+    /// The joint, when there is only one.
+    fn only(self)->Option<usize>{let mut v=self.joints();let j=v.next()?;v.next().is_none().then_some(j)}
+    /// The main joint when nothing else was found.
+    fn or_main(self)->Self{if self.is_empty(){Self::low(1)}else{self}}
+}
+impl std::ops::BitOr for Mask{type Output=Self;fn bitor(self,o:Self)->Self{Self([0,1,2].map(|k|self.0[k]|o.0[k]))}}
+impl std::ops::BitOrAssign for Mask{fn bitor_assign(&mut self,o:Self){*self=*self|o;}}
+impl std::ops::BitAnd for Mask{type Output=Self;fn bitand(self,o:Self)->Self{Self([0,1,2].map(|k|self.0[k]&o.0[k]))}}
+impl std::ops::Not for Mask{type Output=Self;fn not(self)->Self{Self(self.0.map(|v|!v))}}
+impl FromIterator<usize> for Mask{fn from_iter<I:IntoIterator<Item=usize>>(i:I)->Self{i.into_iter().fold(Self::default(),|m,j|m|Self::bit(j))}}
+const ALL:Mask=Mask::low(0xffff);
 const TORSO:usize=0;
 const HEAD:usize=1;
 // Bones of each group: body, head, two arms, two legs.
@@ -287,7 +312,7 @@ pub struct Solid{
 /// hangs from it turns whole.
 fn carried(o:&Object3D,s:&Shape,among:&[usize],body:Option<usize>)->Vec<usize>{
     // A bone that only begins in a shape, like a leg in the body, does not carry it.
-    let within=|b:usize|{let [p,q]=o.anatomy.ends(b);(0..=10).filter(|k|contains(&s.poly,mix2(p,q,*k as f32/10.))).count()>4};
+    let within=|b:usize|{let [p,q]=o.anatomy.ends(b);(0..=10).filter(|k|contains(&s.poly,mix2(p,q,*k as f32/10.))).count()>if o.anatomy.bones[b].fold.is_some(){7}else{4}};
     let mine:Vec<usize>=among.iter().copied().filter(|&b|within(b)).collect();
     let v=o.anatomy.covered(&|p|contains(&s.poly,p),s.b,if mine.is_empty(){among}else{&mine});
     let other=v.iter().filter(|b|Some(b.0)!=body).map(|b|b.1).sum::<f32>();
@@ -307,13 +332,13 @@ fn free_joints(o:&Object3D,s:&mut Solid){
     for j in std::iter::once(0).chain(s.extra.iter().map(|e|e.0)){
         let (b,_)=unslot(j).unwrap();
         for (list,p) in [(&mut s.pivots,a.point(b)),(&mut s.tips,a.tip(b))]{
-            let z=s.parts.iter().filter(|q|q.mask>>j&1==1).flat_map(|q|&q.axis).min_by(|u,v|dist([u[0],u[1]],[p[0],p[1]]).total_cmp(&dist([v[0],v[1]],[p[0],p[1]]))).map_or(0.,|q|q[2]);
+            let z=s.parts.iter().filter(|q|q.mask.has(j)).flat_map(|q|&q.axis).min_by(|u,v|dist([u[0],u[1]],[p[0],p[1]]).total_cmp(&dist([v[0],v[1]],[p[0],p[1]]))).map_or(0.,|q|q[2]);
             list[j]=[p[0],p[1],z];
         }
     }
     // Nothing drawn for a bone: it stays in the plane of the one that carries it.
     for (j,on) in s.extra.clone(){
-        if s.parts.iter().all(|q|q.mask>>j&1==0){
+        if s.parts.iter().all(|q|!q.mask.has(j)){
             let z=s.tips[on][2];s.pivots[j][2]=z;s.tips[j][2]=z;
         }
     }
@@ -601,7 +626,7 @@ fn assemble(o:&Object3D)->Option<Solid>{
         let all:Vec<usize>=(0..o.anatomy.bones.len()).collect();
         let main=carried(o,&shapes[torso],&all,None);
         let trunk=o.anatomy.covered(&|p|contains(&shapes[torso].poly,p),shapes[torso].b,&all).into_iter().max_by(|a,b|a.1.total_cmp(&b.1)).map(|b|b.0);
-        let bits=|v:Vec<usize>|v.into_iter().map(|b|(1 as Mask)<<crate::anatomy::slot(b)).sum::<Mask>().max(1);
+        let bits=|v:Vec<usize>|v.into_iter().map(crate::anatomy::slot).collect::<Mask>().or_main();
         (0..shapes.len()).map(|i|bits(if i==torso{main.clone()}else{carried(o,&shapes[i],&all,trunk)})).collect()
     }else{vec![]};
     let mut parts:Vec<Part>=vec![];
@@ -750,8 +775,8 @@ fn assemble(o:&Object3D)->Option<Solid>{
         let mask=match g{
             _ if free=>own[i],
             None=>ALL,
-            Some(g @ 2..=5) if child && !quad=>1<<GROUPS[g][2],
-            Some(g)=>GROUPS[g].iter().map(|b|(1 as Mask)<<b).sum(),
+            Some(g @ 2..=5) if child && !quad=>Mask::bit(GROUPS[g][2]),
+            Some(g)=>GROUPS[g].iter().copied().collect(),
         };
         // Fingers and hands join the arm without a seam, like the drawn silhouette.
         let label=if child && (matches!(g,Some(2..=5))||free&&s.axis.is_some()&&g!=Some(HEAD)){parts[made[parent[i]].unwrap()].label}else{parts.len() as u16+1};
@@ -812,7 +837,7 @@ fn assemble(o:&Object3D)->Option<Solid>{
             let mesh=rings(&rows,[end(&slices[0]),end(&slices[slices.len()-1])]);
             let deepest=slices.iter().map(|v|v[3]).fold(0.,f32::min);
             let label=parts.len() as u16+1;
-            parts.push(Part{piece:crate::paint::LINE+shapes[muzzle.unwrap_or(h)].line as u32,verts:mesh.0,tris:mesh.1,mask:1<<3,label,dark:false,bone:None,creases:vec![],axis:vec![]});
+            parts.push(Part{piece:crate::paint::LINE+shapes[muzzle.unwrap_or(h)].line as u32,verts:mesh.0,tris:mesh.1,mask:Mask::bit(3),label,dark:false,bone:None,creases:vec![],axis:vec![]});
             // The nose drawn on the front view, at the depth of the side view.
             if let Some(tip)=tip{
                 let nose=o.ink.iter().map(|l|(bbox(l),l)).filter(|(a,_)|{
@@ -833,7 +858,7 @@ fn assemble(o:&Object3D)->Option<Solid>{
                     }).collect();
                     let mesh=loft(&slices,1.);
                     let label=parts.len() as u16+1;
-                    parts.push(Part{piece:crate::paint::LINE+nose_line.unwrap_or(0) as u32,verts:mesh.0,tris:mesh.1,mask:1<<3,label,dark,bone:None,creases:vec![],axis:vec![]});
+                    parts.push(Part{piece:crate::paint::LINE+nose_line.unwrap_or(0) as u32,verts:mesh.0,tris:mesh.1,mask:Mask::bit(3),label,dark,bone:None,creases:vec![],axis:vec![]});
                 }
             }
         }
@@ -977,13 +1002,12 @@ impl Solid{
         Some(move |mask:Mask,bone:Option<usize>,p:V3|->V3{
             let q=if linked{world[bone.unwrap_or(0)].apply(p)}
             else if let (ALL,Some(rig))=(mask,&rig){rig.skin(p[0],p[1]).apply(p)}
-            else if mask.count_ones()==1{world[mask.trailing_zeros() as usize].apply(p)}
+            else if let Some(j)=mask.only(){world[j].apply(p)}
             else{
                 let (mut sum,mut q)=(0.,[0.;3]);
-                let apart=o.anatomy.free()||mask>>pieces::FIRST!=0||self.arms&&mask>>pieces::WINGS.start<<pieces::WINGS.start==mask&&mask>>pieces::WINGS.end==0;
-                for b in mask.trailing_zeros() as usize..128-mask.leading_zeros() as usize{
-                    if mask>>b&1==0{continue}
-                    let d=if apart{seg_dist3(p,self.pivots[b],self.tips[b])}else{seg_dist([p[0],p[1]],flat[b],ends[b])};
+                let wings=self.arms&&mask.joints().all(|j|pieces::WINGS.contains(&j));
+                for b in mask.joints(){
+                    let d=if o.anatomy.free()||wings||b>=pieces::FIRST{seg_dist3(p,self.pivots[b],self.tips[b])}else{seg_dist([p[0],p[1]],flat[b],ends[b])};
                     let w=1./(d*d+0.02).powi(3);
                     q=add(q,mul(world[b].apply(p),w));sum+=w;
                 }
@@ -1261,7 +1285,7 @@ fn freehand_variants(){
         o.profile=profile;o.size=62.;o.width=2.;
         let solid=build(&o).unwrap();
         assert!(solid.parts.len()>=19);
-        let front=solid.parts.iter().filter(|p|p.mask==1<<3).flat_map(|p|&p.verts).map(|v|v[2]).fold(0.,f32::min);
+        let front=solid.parts.iter().filter(|p|p.mask==Mask::bit(3)).flat_map(|p|&p.verts).map(|v|v[2]).fold(0.,f32::min);
         assert!(front< -1.5,"the muzzle follows the side view: {front}");
         for i in 0..5{
             o.rot=[[0.7,1.5708,-0.5,2.4,0.7][i],[0.,0.,0.5,0.,0.][i],0.];

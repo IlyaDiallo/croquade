@@ -511,7 +511,7 @@ pub fn build(o:&Object3D,link:&Link)->Option<Solid>{
             let creases=creases.into_iter().map(|l|l.into_iter().map(bend).collect()).collect();
             let c=bend(p.center);
             z.0+=c[2];z.1+=1.;
-            parts.push(Part{verts,tris,creases,piece:k as u32,mask:0,bone:Some(bone),label:if own||p.prim==Prim::Box{parts.len() as u16+2}else{family(piece,k)},dark:false,axis:vec![c]});
+            parts.push(Part{verts,tris,creases,piece:k as u32,mask:Default::default(),bone:Some(bone),label:if own||p.prim==Prim::Box{parts.len() as u16+2}else{family(piece,k)},dark:false,axis:vec![c]});
         }
         hosts.push((o.ink[front].clone(),bone,z.0/f32::max(z.1,1.)));
     }
@@ -531,7 +531,7 @@ pub fn build(o:&Object3D,link:&Link)->Option<Solid>{
         let Some((verts,tris,axis))=solid::volume(l,&side,z,unit,o.roundness,strength) else{continue};
         drawn[i]=true;
         let label=parts.len() as u16+2;
-        parts.push(Part{piece:crate::paint::LINE+i as u32,verts,tris,creases:vec![],mask:0,bone:Some(bone),label,dark:false,axis});
+        parts.push(Part{piece:crate::paint::LINE+i as u32,verts,tris,creases:vec![],mask:Default::default(),bone:Some(bone),label,dark:false,axis});
     }
     if parts.is_empty(){return None}
     // The remaining lines are laid on the surface (on both flanks of an animal).
@@ -621,6 +621,8 @@ fn library_models_survive_the_transfer(){
 /// Every animal of the library shows a complete skeleton that can be adjusted.
 #[test]
 fn animals_have_an_adjustable_skeleton(){
+    // The models must stay the same from one volume to the next.
+    let _shelf=crate::library::SHELF.lock().unwrap_or_else(|e|e.into_inner());
     let cam=Camera::default();
     let animals:Vec<_>=shelf().into_iter().filter(|t|t.category=="Dinosaures").collect();
     assert!(animals.len()>=5);

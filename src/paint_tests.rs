@@ -87,7 +87,7 @@ fn workshop_brushes_answer_the_mouse(){
     let points=|p:&SketchPad|p.paint.strokes.iter().map(|s|s.pts.len()).sum::<usize>();
     let before=points(&pad);
     pad.pen=ERASE;
-    drag(&mut pad,left,area.center(),Vec2::new(4.,0.));
+    drag(&mut pad,left,area.center()-Vec2::new(40.,0.),Vec2::new(4.,0.));
     assert!(points(&pad)<before);
     // Without a paint tool the left button turns again.
     pad.tool=MODIFY;
@@ -112,7 +112,7 @@ fn painted_models_keep_their_colours(){
         match id{
             "chouette"=>pad.start(crate::sketch::owl(),3,false),
             "robot"=>pad.start([crate::ink::robot(),vec![]],0,false),
-            "automate"=>pad.start([crate::anatomy::lantern(),vec![]],1,false),
+            "automate"=>{pad.start([crate::anatomy::lantern(),vec![]],1,false);pad.anatomy=crate::anatomy::lantern_bones();}
             _=>{pad.open(&Object3D::new(obj3d::find(id).unwrap(),[480.,270.],[40,43,56,255]),None);}
         }
         pad.try_brushes();

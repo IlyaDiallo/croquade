@@ -667,6 +667,12 @@ pub fn open(o:&Object3D,s:&mut Solid){
             }}
             if t.is_empty(){continue}
             if floor{lower(&mut v);}
+            // The back of the mouth is closed: from the side, nothing shows through its corner.
+            else{
+                let first=v.len() as u32;
+                for q in l.iter().filter(|q|dist(**q,jaw.hinge)<jaw.reach*0.55){let p=[q[0],q[1],0.];v.push(p);v.push(jaw.turned(p,1.));}
+                for r in 0..((v.len() as u32-first)/2).saturating_sub(1){let c=first+r*2;t.push([c,c+1,c+3]);t.push([c,c+3,c+2]);}
+            }
             put(s,INSIDE,v,t,mask);
         }
         let long=dist(l[0],l[l.len()-1]);

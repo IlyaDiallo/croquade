@@ -211,8 +211,8 @@ fn only_four_examples(){
     let mut s=Screen::new(&mut app);
     s.size=Vec2::new(1500.,1600.);s.play(&mut app,vec![]);
     let there=|s:&Screen,t:&str|s.texts.iter().any(|v|v.0==t);
-    for t in ["Chat","Oiseau","Mannequin","Automate","Feuille blanche : profil"]{assert!(there(&s,t),"{t}");}
-    for t in ["Dinosaures","T. rex","Formes simples","Chouette","Robot","Quadrupède","Animal de profil"]{assert!(!there(&s,t),"{t}");}
+    for t in ["Chat","Oiseau","Automate","Feuille blanche : profil"]{assert!(there(&s,t),"{t}");}
+    for t in ["Mannequin","Dinosaures","T. rex","Formes simples","Chouette","Robot","Quadrupède","Animal de profil"]{assert!(!there(&s,t),"{t}");}
 }
 /// Body and legs in one closed line: the three legs are cut out and doubled.
 #[test]
@@ -225,7 +225,7 @@ fn an_insect_in_a_single_line(){
     let legs:Vec<_>=s.parts.iter().filter(|p|p.axis.len()>1).map(|p|p.mask).collect();
     assert_eq!((s.parts.len(),legs.len()),(7,6));
     // No two of them on the same bones.
-    for (i,a) in legs.iter().enumerate(){for b in &legs[i+1..]{assert_eq!(a&b,0,"{a:x} {b:x}");}}
+    for (i,a) in legs.iter().enumerate(){for b in &legs[i+1..]{assert!(!a.meets(*b),"{a:?} {b:?}");}}
 }
 
 /// Any joint can go from a skeleton with one click, ready-made ones included.
@@ -258,10 +258,10 @@ fn a_click_removes_a_bone(){
     s.click(&mut app,"Quadrupède");
     s.click(&mut app,"Ajouter / supprimer des os");
     let a=app.pad.as_ref().unwrap().anatomy.clone();
-    assert!(a.kind==OWN&&a.bones.len()==10&&a.skull()==Some(3)&&a.limbs().len()==2,"{a:?}");
+    assert!(a.kind==OWN&&a.bones.len()==13&&a.skull()==Some(3)&&a.limbs().len()==2,"{a:?}");
     s.click(&mut app,"🗑 Supprimer un os");
     let at=page(&s,middle(&app,3));s.drag(&mut app,at,Vec2::ZERO);
-    assert_eq!(bones(&app),9);
+    assert_eq!(bones(&app),12);
 }
 /// Ready-made skeletons set free: same model at rest, every limb still moves.
 #[test]
@@ -272,6 +272,7 @@ fn a_ready_made_skeleton_set_free_keeps_its_model(){
         let mut p=pad(lines,kind,side);
         // The example comes with its skeleton in place and its wing apart.
         if kind==3{p.start_sheet(sheets().iter().position(|s|s.0=="Oiseau").unwrap());}
+        if kind==1{p.anatomy=crate::anatomy::lantern_bones();}
         assert_eq!(if side{p.once()}else{[true;2]},[true;2]);
         let before=crate::solid::build(&p.object().unwrap()).unwrap();
         p.loosen();
@@ -295,6 +296,7 @@ fn loose_picture(){
         for free in [false,true]{
             let mut p=pad(lines.clone(),kind,side);
             if kind==3{p.start_sheet(sheets().iter().position(|s|s.0=="Oiseau").unwrap());}
+        if kind==1{p.anatomy=crate::anatomy::lantern_bones();}
             if free{p.loosen();}
             let base=p.object().unwrap();
             for bend in [false,true]{
@@ -356,4 +358,147 @@ fn a_kept_skeleton_stays_in_sight(){
         if empty{assert_eq!(a.points,Anatomy::insect(true).points);}
     }
     std::fs::remove_file(file).unwrap();
+}
+/// The sample cat from every side, still, speaking and walking.
+#[test]
+#[ignore]
+fn cat_picture(){
+    let mut sheet=image::RgbaImage::new(2000,2000);
+    for (row,(name,sound,walk)) in [("Chat",0,false),("Chat",3,false),("Chat",0,true),("Oiseau",3,false),("Automate",3,false)].into_iter().enumerate(){
+        let mut p=SketchPad::blank();
+        p.start_sheet(sheets().iter().position(|s|s.0==name).unwrap());
+        let base=p.object().unwrap();
+        for (k,(yaw,pitch)) in [(0.,0.),(0.76,0.),(1.5708,0.),(-0.6,0.),(0.5,-0.7)].into_iter().enumerate(){
+            let mut o=base.clone();
+            o.pos=[480.,270.];o.size=if name=="Oiseau"{24.}else{42.};o.width=2.;o.rot=[yaw,pitch,0.];
+            if walk{for (j,a) in [(4,0.4),(7,-0.4),(10,-0.35),(13,0.35),(3,0.3),(64,0.3),(65,-0.5),(66,-0.6)]{o.set_joint(j,[0.,0.,a]);}}
+            crate::mouth::say(&mut o,sound);
+            let im=crate::export::render_image(&crate::model::Drawing{strokes:vec![],objects:vec![o]},&obj3d::Camera::default(),960);
+            image::imageops::overlay(&mut sheet,&image::imageops::crop_imm(&im,280,70,400,400).to_image(),(k*400) as i64,(row*400) as i64);
+        }
+    }
+    sheet.save("shots/chat.png").unwrap();
+    // The mouths, closer.
+    let mut sheet=image::RgbaImage::new(1920,1560);
+    for (row,(name,at)) in [("Chat",[285.,93.]),("Oiseau",[245.,125.]),("Automate",[150.,55.])].into_iter().enumerate(){
+        let mut p=SketchPad::blank();
+        p.start_sheet(sheets().iter().position(|s|s.0==name).unwrap());
+        let [l,t,r,b]=crate::sketch::bounds(&p.views[0]);
+        let k=7.65/(b-t)*170.;
+        let base=p.object().unwrap();
+        for (n,(sound,yaw)) in [(0,1.5708),(3,0.),(3,0.7),(6,1.3)].into_iter().enumerate(){
+            let mut o=base.clone();
+            o.size=170.;o.width=2.5;o.rot=[yaw,0.,0.];
+            o.pos=[480.-(at[0]-(l+r)*0.5)*k*yaw.cos(),270.-(at[1]-(t+b)*0.5)*k];
+            crate::mouth::say(&mut o,sound);
+            let im=crate::export::render_image(&crate::model::Drawing{strokes:vec![],objects:vec![o]},&obj3d::Camera::default(),960);
+            image::imageops::overlay(&mut sheet,&image::imageops::crop_imm(&im,240,10,480,520).to_image(),(n*480) as i64,(row*520) as i64);
+        }
+    }
+    sheet.save("shots/bouches-exemples.png").unwrap();
+}
+/// The sample cat: two ears, four legs, a jaw that opens, and one mouth in one piece from the front.
+#[test]
+fn the_sample_cat_is_whole(){
+    let cam=obj3d::Camera::default();
+    let mut p=SketchPad::blank();
+    p.start_sheet(sheets().iter().position(|s|s.0=="Chat").unwrap());
+    assert_eq!(p.once(),[true;2],"each leg is drawn once");
+    let base=p.object().unwrap();
+    let s=crate::solid::build(&base).unwrap();
+    // Body and head, tail; two ears and four legs.
+    assert_eq!(s.parts.len(),8);
+    // The legs of one flank are those of the other, as in a mirror, joints included.
+    for line in [3,4]{
+        let legs:Vec<_>=s.parts.iter().filter(|q|q.piece==crate::paint::LINE+line).collect();
+        assert!(legs.len()==2&&legs[0].verts.iter().zip(&legs[1].verts).all(|(a,b)|a[0]==b[0]&&a[1]==b[1]&&a[2]==-b[2]));
+    }
+    for (near,far) in [(4,7),(5,8),(6,9),(10,13),(11,14),(12,15)]{
+        let (a,b)=(s.pivots[near],s.pivots[far]);
+        assert!(a[0]==b[0]&&a[1]==b[1]&&(a[2]+b[2]).abs()<1e-4&&a[2]< -0.05,"{a:?} {b:?}");
+    }
+    let ears:Vec<_>=s.parts.iter().filter(|q|q.piece==crate::paint::LINE+1).collect();
+    let wide=|q:&crate::solid::Part|{let z=q.verts.iter().map(|v|v[2]).fold([f32::MAX,f32::MIN],|a,z|[a[0].min(z),a[1].max(z)]);(z[0],z[1])};
+    let (a,b)=(wide(ears[0]),wide(ears[1]));
+    assert!(ears.len()==2&&(a.1<0.&&b.0>0.||b.1<0.&&a.0>0.),"{a:?} {b:?}");
+    // Shut, its line goes across the lips without a hole.
+    let lips=s.details.iter().flatten().filter(|d|d.0[0]>base.mouth.as_ref().unwrap().line[0][0]-0.12&&(d.0[1]-base.mouth.as_ref().unwrap().line[0][1]).abs()<0.12).map(|d|d.0[2]).collect::<Vec<_>>();
+    let mut z=lips.clone();z.sort_by(f32::total_cmp);
+    let gap=z.windows(2).map(|w|w[1]-w[0]).fold(0.,f32::max);
+    assert!(z.len()>4&&gap<0.12,"{gap} {z:?}");
+    let mut o=base.clone();crate::mouth::say(&mut o,3);
+    let open=crate::solid::build(&o).unwrap();
+    for piece in [crate::mouth::INSIDE,crate::mouth::TEETH,crate::mouth::TONGUE]{assert!(open.parts.iter().any(|p|p.piece==piece),"{piece}");}
+    assert!(open.pose(&o,&cam).unwrap().iter().flatten().all(|v|v.is_finite()));
+}
+/// Every example has its mouth: a jaw for the cat and the bird, a drawn one for the robot.
+#[test]
+fn the_examples_speak(){
+    for (name,jaw) in [("Chat",true),("Oiseau",true),("Automate",false)]{
+        let mut p=SketchPad::blank();
+        p.start_sheet(sheets().iter().position(|s|s.0==name).unwrap());
+        let o=p.object().unwrap();
+        assert!(crate::mouth::speaks(&o)&&crate::mouth::articulated(&o)==jaw,"{name}");
+        let look=|sound:u8|{let mut o=o.clone();crate::mouth::say(&mut o,sound);serde_json::to_string(&(obj3d::strokes(std::slice::from_ref(&o),&obj3d::Camera::default()).to_vec(),crate::mouth::render(&o,&obj3d::Camera::default()))).unwrap()};
+        assert!(look(0)!=look(3)&&look(3)!=look(7),"{name}");
+    }
+}
+/// The three bones of the tail move the tail, and nothing else does.
+#[test]
+fn a_tail_has_its_bones(){
+    use crate::anatomy::TAILS;
+    let cam=obj3d::Camera::default();
+    // The body, its legs and its tail in a single gesture.
+    let mut line=crate::profile_tests::traced();
+    line[0].pop();
+    line[0].extend([[44.,148.],[24.,133.],[9.,98.],[5.,64.],[19.,62.],[22.,90.],[36.,119.],[58.,129.]]);
+    line[0].remove(0);let start=line[0][0];line[0].push(start);
+    let mut whole=pad(line,2,true);
+    let cat={let mut p=SketchPad::blank();p.start_sheet(sheets().iter().position(|s|s.0=="Chat").unwrap());p.object().unwrap()};
+    let pose=|o:&Object3D|crate::solid::build(o).unwrap().pose(o,&cam).unwrap();
+    let s=crate::solid::build(&cat).unwrap();
+    let owner:Vec<usize>=s.parts.iter().enumerate().flat_map(|(k,p)|std::iter::repeat_n(k,p.verts.len())).collect();
+    let tail=s.parts.iter().position(|p|p.piece==crate::paint::LINE+2).unwrap();
+    let rest=pose(&cat);
+    let moved=|j:usize|{
+        let mut o=cat.clone();o.rotate_joint_on_screen(j,0.5,&cam);
+        assert!(o.joint(j)[2].abs()>0.3,"{j}");
+        let mut v:Vec<usize>=owner.iter().zip(rest.iter().zip(&pose(&o))).filter(|(_,(a,b))|obj3d::len(obj3d::sub(**a,**b))>0.5).map(|v|*v.0).collect();
+        v.dedup();v
+    };
+    let names=cat.joint_names();
+    for j in TAILS{
+        assert_eq!(moved(j),vec![tail],"{j}");
+        assert!(names.iter().any(|n|n.0==j)&&cat.joint_handles(&cam).iter().any(|h|h.0==j));
+    }
+    // The rest of the skeleton is still there, at the same place as without a tail.
+    let plain={let mut o=cat.clone();o.anatomy.points.truncate(21);o};
+    let (all,before)=(cat.joint_handles(&cam),plain.joint_handles(&cam));
+    assert_eq!((all.len(),before.len()),(18,15));
+    for h in &before{assert!(all.contains(h)&&cat.bone_axis(h.0,&cam)==plain.bone_axis(h.0,&cam),"{h:?}");}
+    assert_eq!(cat.skeleton_lines(&cam).len(),18);
+    for j in 1..16{let m=moved(j);assert!(!m.is_empty()&&!m.contains(&tail),"{j}");}
+    // Kept in a file, and shown in the workshop where they were.
+    let mut again=SketchPad::blank();
+    assert!(again.open(&serde_json::from_str(&serde_json::to_string(&cat).unwrap()).unwrap(),None));
+    assert!(again.anatomy.tail().is_some());
+    // From before: no bones in the tail until the model is opened; then they follow the drawing.
+    let mut old=cat.clone();old.anatomy.points.truncate(21);
+    assert!(old.anatomy.active()&&old.joint_names().iter().all(|n|n.0<64));
+    pose(&old);
+    let mut again=SketchPad::blank();assert!(again.open(&old,None));
+    let (t,line)=(again.anatomy.tail().unwrap(),&again.views[0][2]);
+    for q in t{assert!(line.iter().any(|p|dist(*p,q)<14.),"{q:?}");}
+    assert!(dist(t[3],[13.,66.])<14.,"{t:?}");
+    // No tail drawn: no joint for it.
+    let o={let q=crate::anatomy::quadruped();pad([0,2,3,4,5,6,7].map(|i|q[i].clone()).to_vec(),2,true).object().unwrap()};
+    assert!(o.joint_handles(&cam).iter().all(|h|h.0<64));
+    // In one line with the body, it bends too.
+    let drawn=whole.object().unwrap();
+    let place=crate::solid::build(&drawn).unwrap();
+    assert!(place.extra.iter().any(|e|e.0==TAILS[0]),"the tail of a single line");
+    {
+        let mut o=drawn.clone();o.set_joint(TAILS[0],[0.,0.,0.6]);
+        assert!(pose(&o).iter().flatten().all(|v|v.is_finite())&&pose(&o)!=pose(&drawn));
+    }
 }

@@ -25,13 +25,14 @@ pub(super) struct Desk{
     radius:f32,
     hold:Option<Hold>,
     /// Part of the page that is shown: its middle and half its height.
-    lens:Option<[f32;3]>,
+    pub(super) lens:Option<[f32;3]>,
     pub(super) word:String,
     /// When the word began, and its sounds.
     pub(super) saying:Option<(f64,Vec<u8>)>,
     close:bool,
 }
 impl Default for Desk{fn default()->Self{Self{tool:PLACE,ink:LINE_ONLY,radius:0.5,hold:None,lens:None,word:"Bonjour".into(),saying:None,close:true}}}
+impl Desk{pub(super) fn release(&mut self){self.hold=None;}}
 
 /// The buttons of the sounds; tells which one was chosen.
 fn sounds(ui:&mut Ui,now:u8)->Option<u8>{
@@ -254,7 +255,9 @@ impl SketchPad{
         let split=r.left()+r.width()*0.54;
         let (left,right)=(Rect::from_min_max(r.min,Pos2::new(split,cards.top())),Rect::from_min_max(Pos2::new(split,r.top()),Pos2::new(r.right(),cards.top())));
         self.page(ui,left,spoken.0);
+        self.mouth_bar(ui,left);
         self.live_view(ui,right,spoken);
+        self.eye_bar(ui,right,eyes::TALKING);
         self.cards(ui,cards,spoken.0);
         ui.painter().vline(split,left.y_range(),egui::Stroke::new(1.,Color32::from_gray(215)));
         ui.painter().hline(r.x_range(),cards.top(),egui::Stroke::new(1.,Color32::from_gray(215)));
@@ -279,27 +282,11 @@ impl SketchPad{
     fn page(&mut self,ui:&mut Ui,r:Rect,sound:u8){
         let resp=ui.interact(r,ui.scope_id().with("mouth_page"),Sense::click_and_drag());
         let painter=ui.painter_at(r);
-        let mut lens=self.lens();
-        let scale=|l:[f32;3]|r.height().min(r.width())*0.5/l[2];
-        if let Some(h)=resp.hover_pos(){
-            let wheel=ui.input(|i|i.smooth_scroll_delta.y);
-            if wheel!=0.{
-                let at=|l:[f32;3]|[l[0]+(h.x-r.center().x)/scale(l),l[1]+(h.y-r.center().y)/scale(l)];
-                let was=at(lens);
-                lens[2]=(lens[2]*(-wheel*0.0025).exp()).clamp(4.,200.);
-                let now=at(lens);
-                lens=[lens[0]+was[0]-now[0],lens[1]+was[1]-now[1],lens[2]];
-                self.desk.lens=Some(lens);
-            }
-        }
-        let s=scale(lens);
+        let lens=self.lens();
+        let (resp,lens)=self.look_mouth(ui,resp,r,lens);
+        let s=r.height().min(r.width())*0.5/lens[2];
         let pos=|p:[f32;2]|r.center()+Vec2::new(p[0]-lens[0],p[1]-lens[1])*s;
         let page=|p:Pos2|[lens[0]+(p.x-r.center().x)/s,lens[1]+(p.y-r.center().y)/s];
-        // The background moves with the other buttons.
-        if resp.dragged()&&!resp.dragged_by(egui::PointerButton::Primary){
-            let d=resp.drag_delta()/s;
-            self.desk.lens=Some([lens[0]-d.x,lens[1]-d.y,lens[2]]);
-        }
         let over=resp.hover_pos().filter(|_|self.desk.tool==TAKE).and_then(|p|closest(&self.views[0],&|_|false,page(p),9./s));
         for (i,l) in self.views[0].iter().enumerate(){
             let far=self.link.as_ref().is_some_and(|k|k.piece_of(0,i).is_some_and(|p|k.pieces[p].far));
@@ -412,6 +399,7 @@ impl SketchPad{
     /// The model in space, as it speaks.
     fn live_view(&mut self,ui:&mut Ui,r:Rect,(sound,last,f):(u8,u8,f32)){
         let resp=ui.interact(r,ui.scope_id().with("mouth_volume"),Sense::click_and_drag());
+        let resp=self.look(ui,resp,r,eyes::TALKING,true);
         if resp.dragged(){
             self.angle+=resp.drag_delta().x*0.012;
             self.pitch=(self.pitch+resp.drag_delta().y*0.012).clamp(-1.5,1.5);
@@ -446,11 +434,16 @@ impl SketchPad{
                     fit=Some((r.center()-Vec2::new(c[0],c[1])*s,s));}
             }
         }
-        if let Some((off,s))=fit{draw_fit(&painter,off,s,&lines);}
+        if let Some(fit)=fit{
+            let eye=self.eyes.at[eyes::TALKING];
+            let (off,s)=eye.seen(r,fit);
+            for l in lines.iter_mut().filter(|l|l.width>0.&&l.color==o.color){l.width*=eye.zoom.powf(-0.8);}
+            draw_fit(&painter,off,s,&lines);
+        }
         say_on(&painter,r,&format!("{}   —   glissez pour tourner",SOUNDS[sound as usize].0));
         let corner=Rect::from_min_size(r.right_top()+Vec2::new(-156.,8.),Vec2::new(148.,24.));
         painter.rect_filled(corner.expand(3.),5.,Color32::from_white_alpha(225));
-        ui.put(Rect::from_min_size(r.right_top()+Vec2::new(-156.,8.),Vec2::new(148.,24.)),egui::Checkbox::new(&mut self.desk.close,"Vue rapprochée"));
+        ui.put(Rect::from_min_size(r.right_top()+Vec2::new(-156.,8.),Vec2::new(148.,24.)),egui::Checkbox::new(&mut self.desk.close,"Vue rapprochée")).changed().then(||self.eyes.at[eyes::TALKING]=Default::default());
         resp.on_hover_cursor(egui::CursorIcon::Grab);
     }
     /// One card for each sound.

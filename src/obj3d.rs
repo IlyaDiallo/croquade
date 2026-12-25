@@ -387,7 +387,6 @@ impl Template {
 
 #[path="atelier.rs"]
 mod atelier;
-pub const CATEGORIES: [&str;1] = ["Personnages"];
 /// Builds a template part by part.
 struct Bld {
     bones: Vec<BoneDef>,
@@ -2144,7 +2143,7 @@ pub fn templates() -> Vec<&'static Template> {
     }
     v.retain(|t| match t.category{
         REMOVED=>false,
-        "Personnages"=>t.id=="studio_adulte",
+        "Personnages"=>false,
         _=>!builtin_templates().iter().any(|b|b.id==t.id),
     });
     v
@@ -2165,9 +2164,9 @@ pub fn find(id: &str) -> Option<&'static Template> {
 pub fn shelf()->Vec<&'static Template>{
     builtin_templates().iter().filter(|t|match t.category{"Personnages"=>t.id=="studio_adulte","Dinosaures"=>t.id!="pteranodon",c=>c=="Formes"}).collect()
 }
-/// Categories in library order: the usual ones, then any new ones from the library folder.
+/// Categories of the models of the library folder.
 pub fn categories() -> Vec<&'static str> {
-    let mut c: Vec<&'static str> = CATEGORIES.to_vec();
+    let mut c: Vec<&'static str> = vec![];
     for t in templates() {
         if !c.contains(&t.category) {
             c.push(t.category);
@@ -2802,7 +2801,13 @@ impl Object3D {
     /// The joints that the person can move, with their names.
     pub fn joint_names(&self)->Vec<(usize,String)>{
         if self.anatomy.free()&&self.link.is_none(){return self.anatomy.joints()}
-        self.template().map_or(vec![],|t|t.bones.iter().enumerate().skip(1).map(|(i,b)|(i,if self.anatomy.active(){self.anatomy.label(i,b.name)}else{b.name}.to_string())).collect())
+        let mut names:Vec<(usize,String)>=self.template().map_or(vec![],|t|t.bones.iter().enumerate().skip(1).map(|(i,b)|(i,if self.anatomy.active(){self.anatomy.label(i,b.name)}else{b.name}.to_string())).collect());
+        // Those of the tail, when there is one.
+        if self.link.is_none()&&self.anatomy.tail().is_some(){if let Some(s)=self.solid(){
+            use crate::anatomy::{TAILS,TAIL_NAMES};
+            names.extend(TAILS.into_iter().zip(TAIL_NAMES).filter(|t|s.extra.iter().any(|e|e.0==t.0)).map(|(j,n)|(j,n.to_string())));
+        }}
+        names
     }
     /// Turned to zero, it is seen from its side (four-legged sketches always were).
     pub fn sideways(&self)->bool{
@@ -3736,7 +3741,7 @@ mod tests {
     fn every_template_draws() {
         let cam = Camera::default();
         let mut ids = std::collections::HashSet::new();
-        for t in templates() {
+        for t in builtin_templates() {
             assert!(ids.insert(t.id), "duplicate id {}", t.id);
             let o = Object3D::new(t, [480.0, 270.0], [0, 0, 0, 255]);
             let s = generate(&[o], None, &cam);
@@ -3748,15 +3753,11 @@ mod tests {
                 assert!(d.part < t.parts.len());
             }
         }
-        for c in CATEGORIES {
-            assert!(templates().iter().any(|t| t.category == c), "{c} is empty");
-        }
     }
 
     #[test]
     fn focused_library() {
-        assert_eq!(templates().iter().filter(|t|t.category=="Personnages").count(),1);
-        for c in ["Formes","Dinosaures"] {
+        for c in ["Personnages","Formes","Dinosaures"] {
             assert!(templates().iter().all(|t| t.category != c), "{c}");
             // Still there for the films that have them.
             assert!(shelf().iter().filter(|t| t.category == c).all(|t| find(t.id).is_some()));

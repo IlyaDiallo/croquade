@@ -273,7 +273,7 @@ pub(super) fn panel(ui:&mut Ui,pad:&mut SketchPad){
         let grown=ui.add(egui::Slider::new(&mut r.width,20.0..=1200.).logarithmic(true).show_value(false).text("Taille"));
         if grown.drag_started()||grown.changed()&&!grown.dragged(){pad.checkpoint();}
         if ui.checkbox(&mut r.flip,"Retourner").changed(){pad.checkpoint();}
-        ui.small("Glissez l’image pour la déplacer. La molette change sa taille.");
+        ui.small("Glissez l’image pour la déplacer. La molette change sa taille ; Ctrl + molette rapproche la page.");
     }
     if pad.tool==CUT{ui.small("Encadrez un motif sur l’image : pelage, tissu, écorce… Il s’ajoute aux textures de la peinture.");}
     ui.add(egui::Slider::new(&mut r.opacity,0.05..=1.).show_value(false).text("Opacité"));

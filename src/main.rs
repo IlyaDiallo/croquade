@@ -76,6 +76,11 @@ fn main() -> eframe::Result {
                 let tab = args.get(i + 2).and_then(|a| a.parse().ok()).unwrap_or(0usize).min(5);
                 app.open_workshop(id, tab, args.iter().any(|a| a == "--articulations"), args.iter().any(|a| a == "--peinture"));
             }
+            // --loupe <zoom> [x y]: looks closer at its views
+            if let Some(i) = args.iter().position(|a| a == "--loupe") {
+                let n = |k: usize, d: f32| args.get(i + k).and_then(|a| a.parse().ok()).unwrap_or(d);
+                app.look_closer(n(1, 3.0), n(2, 0.0), n(3, 0.0));
+            }
             // --reference <picture>: lies under the drawing of the workshop
             if let Some(f) = args.iter().position(|a| a == "--reference").and_then(|i| args.get(i + 1)) {
                 app.show_reference(&cc.egui_ctx, f.into());

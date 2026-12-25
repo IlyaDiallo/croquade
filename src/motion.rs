@@ -189,7 +189,7 @@ pub fn carry(a:&Pose,b:&Pose,o:&mut Object3D){
 }
 /// Same shape, colours and lines as `src`, without moving.
 pub fn wear(o:&mut Object3D,src:&Object3D){
-    let skeleton=o.template==src.template&&o.anatomy.alike(&src.anatomy);
+    let skeleton=o.template==src.template&&(o.anatomy.alike(&src.anatomy)||src.anatomy.extends(&o.anatomy));
     let mut n=src.clone();
     n.uid=o.uid;n.pos=o.pos;n.depth=o.depth;n.grounded=o.grounded;n.rot=o.rot;n.face=o.face;n.folded=o.folded;n.say=o.say;
     n.stretch=[o.stretch[0],o.stretch[1],src.stretch[2]];

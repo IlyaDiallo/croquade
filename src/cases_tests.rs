@@ -1,5 +1,4 @@
-// Checks of the cases: inserting them anywhere, moving them, and the flat screens.
-use super::cases::Kind;
+// Checks of the cases: inserting them anywhere, moving them, and their surface.
 use super::motion_tests::{app,painted_rex,Screen};
 use super::*;
 use crate::still::{Picture,Still};
@@ -23,6 +22,7 @@ fn film(app:&App,i:usize,w:u32)->RgbaImage{
     let s=app.project.film_sequence().into_iter().find(|s|s.panel==i).unwrap();
     export::render_shot(&app.project,s,w)
 }
+fn azure()->Still{Still{color:[126,176,214],..Still::blank()}}
 const RED:[u8;4]=[200,30,30,255];
 const BLUE:[u8;4]=[20,40,220,255];
 
@@ -66,54 +66,60 @@ fn cases_are_inserted_anywhere(){
     app.project.panels[2].title="La fin".into();
     app.renumber();
     // Before the first, with its models; between two others, with the models of the one before.
-    app.insert_case(0,Kind::Drawn);
+    app.insert_case(0);
     assert_eq!(names(&app),["Case 1","Case 2","Case 3","La fin"]);
     assert!(app.sel_panel==0&&app.panel().sketch.objects.len()==1);
-    app.insert_case(2,Kind::Drawn);
+    app.insert_case(2);
     assert!(app.sel_panel==2&&app.panel().sketch.objects.len()==1&&app.project.panels.len()==5);
     app.do_undo();app.do_undo();assert_eq!(app.project.panels.len(),3);
-    // With the pointer: the « + » before the second case, then its menu.
+    // With the pointer: the « + » before the second case, without any menu.
     let mut s=Screen::new(&mut app);
     let plus=|s:&Screen,k:usize|{let mut v:Vec<_>=s.texts.iter().filter(|t|t.0=="✚").map(|t|t.1.center()).collect();v.sort_by(|a,b|a.x.total_cmp(&b.x));assert_eq!(v.len(),s.texts.iter().filter(|t|t.0=="✚").count());v[k]};
     let p=plus(&s,1);s.drag(&mut app,p,Vec2::ZERO);
-    s.click(&mut app,"■ Écran de couleur");
-    assert_eq!(names(&app),["Case 1","Écran","Case 3","La fin"]);
-    assert!(app.sel_panel==1&&app.panel().still==Some(Still::plain())&&app.tool==Tool::Pen);
-    // A case after the screen goes on with the set and the models from before it.
-    s.click(&mut app,"✚ Nouvelle case après celle-ci");
-    assert!(app.sel_panel==2&&app.panel().still.is_none()&&app.panel().sketch.objects.len()==1&&app.panel().camera.ground_line);
+    assert_eq!(names(&app),["Case 1","Case 2","Case 3","La fin"]);
+    assert!(app.sel_panel==1&&app.panel().still.is_none()&&app.panel().sketch.objects.len()==1);
+    // A coloured case with models goes on in the next one; one with nothing else is passed over.
+    app.project.panels[1].still=Some(azure());
+    for _ in 0..2{s.play(&mut app,vec![]);}
+    s.click(&mut app,"✚ Case après");
+    assert!(app.sel_panel==2&&app.panel().still==Some(azure())&&app.panel().sketch.objects.len()==1&&app.panel().camera.ground_line);
+    app.project.panels[2].sketch.objects.clear();app.project.panels[2].title="Écran".into();app.project.panels[1].still=None;
+    for _ in 0..2{s.play(&mut app,vec![]);}
+    s.click(&mut app,"✚ Case après");
+    assert!(app.sel_panel==3&&app.panel().still.is_none()&&app.panel().sketch.objects.len()==1);
     // From the buttons on the side.
     app.select_panel(0);for _ in 0..2{s.play(&mut app,vec![]);}
-    s.click(&mut app,"✚ Insérer avant");s.click(&mut app,"✏ Case à dessiner");
-    assert!(app.sel_panel==0&&app.project.panels.len()==6&&names(&app)[2]=="Écran");
+    s.click(&mut app,"✚ Case avant");
+    assert!(app.sel_panel==0&&app.project.panels.len()==7&&names(&app)[3]=="Écran");
     // The last card of the list.
     s.size.x=2600.;for _ in 0..3{s.play(&mut app,vec![]);}
-    s.click(&mut app,"✚\nNouvelle case");s.click(&mut app,"■ Écran de couleur");
-    assert!(app.sel_panel==6&&app.panel().still.is_some());
-    s.click(&mut app,"✚\nNouvelle case");s.click(&mut app,"✏ Case à dessiner");
-    assert!(app.sel_panel==7&&app.panel().still.is_none());
+    s.click(&mut app,"✚\nNouvelle case");
+    assert!(app.sel_panel==7);
+    s.click(&mut app,"✚\nNouvelle case");
+    assert!(app.sel_panel==8&&app.project.panels.len()==9);
     // Removed with a right click on its picture, and brought back.
     let (at,all)=(thumb_at(&s,2,false),names(&app));
     let press=|pressed|egui::Event::PointerButton{pos:at,button:egui::PointerButton::Secondary,pressed,modifiers:Default::default()};
     s.play(&mut app,vec![egui::Event::PointerMoved(at)]);s.play(&mut app,vec![press(true)]);s.play(&mut app,vec![press(false)]);
     for _ in 0..2{s.play(&mut app,vec![]);}
     s.click(&mut app,"🗑 Supprimer cette case");
-    assert!(app.project.panels.len()==7&&app.sel_panel==1);
+    assert!(app.project.panels.len()==8&&app.sel_panel==1);
     app.do_undo();assert_eq!(names(&app),all);
 }
 
 /// The colour is under the pencil, on the sheet, in the film, on the board.
 #[test]
-fn a_flat_screen_is_drawn_on(){
+fn a_coloured_case_is_drawn_on(){
     let mut app=app(vec![vec![painted_rex()]]);
-    app.insert_case(1,Kind::Color);
+    app.keep_objects=false;app.insert_case(1);app.tool=Tool::Pen;
+    app.project.panels[1].still=Some(azure());app.project.panels[1].camera.ground_line=false;
     let mut s=Screen::new(&mut app);
     app.color=Color32::WHITE;app.pen_size=30.;
     let r=app.last_view;
     s.drag(&mut app,r.lerp_inside(Vec2::new(0.3,0.5)),Vec2::new(r.width()*0.4,0.));
     assert_eq!(app.panel().sketch.strokes.len(),1);
     let im=film(&app,1,960);
-    let c=Still::plain().color;
+    let c=azure().color;
     assert_eq!(im.get_pixel(480,100).0[..3],c);
     assert_eq!(im.get_pixel(480,500).0[..3],c,"no ground line");
     assert_eq!(im.get_pixel(480,270).0,[255;4]);
@@ -123,9 +129,51 @@ fn a_flat_screen_is_drawn_on(){
     // The other case hasn't changed, and the film shows the screen for its length.
     assert_eq!(film(&app,0,960).get_pixel(480,20).0,[255;4]);
     assert_eq!(app.project.film_sequence().iter().filter(|s|s.panel==1).count(),24);
-    // Off and on again from the panel, with undo.
-    s.click(&mut app,"🖼 Écran fixe");assert!(app.panel().still.is_none()&&app.panel().camera.ground_line);
-    app.do_undo();assert!(app.panel().still.is_some()&&!app.panel().camera.ground_line);
+    // Half seen: the white of the paper comes through, the same in the film and on the screen.
+    app.project.panels[1].still=Some(Still{alpha:0.5,..azure()});
+    let half=film(&app,1,960).get_pixel(480,100).0;
+    for k in 0..3{assert!((half[k] as f32-(c[k] as f32+255.)*0.5).abs()<=1.,"{half:?}");}
+    // Back to white paper from the panel, with undo.
+    for _ in 0..2{s.play(&mut app,vec![]);}
+    s.click(&mut app,"Page blanche");assert!(app.panel().still.is_none());
+    app.do_undo();assert!(app.panel().still==Some(Still{alpha:0.5,..azure()}));
+}
+
+/// The opacity is set in the panel of any case, models or not, and is kept with the project.
+#[test]
+fn the_surface_is_set_on_any_case(){
+    let mut app=app(vec![vec![painted_rex()]]);
+    let pic=Picture::new(half(RED,BLUE,96,54)).unwrap();
+    app.project.panels[0].still=Some(Still{color:[10,200,10],picture:Some(pic),..Still::blank()});
+    let mut s=Screen::new(&mut app);
+    let full=film(&app,0,960);
+    assert_eq!(full.get_pixel(5,5).0,RED);
+    // The two sliders: the one of the colour, then the one of the image.
+    let mut at:Vec<Pos2>=s.texts.iter().filter(|t|t.0=="Opacité").map(|t|t.1.left_center()).collect();
+    at.sort_by(|a,b|a.y.total_cmp(&b.y));
+    assert_eq!(at.len(),2);
+    let numbers:Vec<Pos2>=at.iter().map(|q|s.texts.iter().filter(|t|t.0==" %"&&(t.1.center().y-q.y).abs()<6.).map(|t|t.1.left_center()).next().unwrap()).collect();
+    for (k,n) in numbers.iter().enumerate(){
+        let before=app.undo.len();
+        s.drag(&mut app,*n-Vec2::new(44.,0.),Vec2::new(-45.,0.));
+        let t=app.panel().still.clone().unwrap();
+        let v=[t.alpha,t.picture_alpha];
+        assert!(v[k]>0.2&&v[k]<0.8&&(k==1||v[1]==1.),"{v:?}");
+        assert_eq!(app.undo.len(),before+1,"one step to undo");
+    }
+    let t=app.panel().still.clone().unwrap();
+    let p=film(&app,0,960).get_pixel(5,5).0;
+    for k in 0..3{
+        let under=[10.,200.,10.][k]*t.alpha+255.*(1.-t.alpha);
+        let want=RED[k] as f32*t.picture_alpha+under*(1.-t.picture_alpha);
+        assert!((p[k] as f32-want).abs()<=2.5,"{p:?} {want}");
+    }
+    // Saved with the project; cases made before had no opacity and stay as they were.
+    let back:Panel=serde_json::from_str(&serde_json::to_string(app.panel()).unwrap()).unwrap();
+    assert!(back.still==app.panel().still);
+    let old:Still=serde_json::from_str(r#"{"color":[1,2,3],"fill":true}"#).unwrap();
+    assert!(old==Still{color:[1,2,3],fill:true,..Still::blank()});
+    assert_eq!(app.panel().sketch.objects.len(),1);
 }
 
 #[test]
@@ -172,6 +220,11 @@ fn image_files_become_cases(){
     app.read_stills(Some(1),1,vec![b]);wait(&mut app,&mut s);
     assert!(pic(&app,1)==pic(&app,2)&&names(&app).len()==4);
     app.do_undo();assert!(pic(&app,1)!=pic(&app,2));
+    // On a case that had none; those chosen with it get cases of their own, after it.
+    app.read_stills(Some(3),4,vec![a.clone(),a.clone()]);wait(&mut app,&mut s);
+    assert_eq!(names(&app),["A","Le matin","Le soir","B","Le matin"]);
+    assert!(app.sel_panel==3&&pic(&app,3)==pic(&app,4)&&!app.panel().camera.ground_line&&app.panel().still.as_ref().unwrap().color==[255;3]);
+    app.do_undo();assert!(names(&app).len()==4&&app.project.panels[3].still.is_none());
     // Shown on the sheet as an image.
     app.select_panel(1);for _ in 0..2{s.play(&mut app,vec![]);}
     let view=app.last_view.expand(1.);

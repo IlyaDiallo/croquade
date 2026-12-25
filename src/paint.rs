@@ -524,11 +524,12 @@ impl View{
         let (z,id)=self.raster.look([q[0],q[1]]);
         id==0||q[2]<=z+self.eps
     }
-    pub fn render(&self,paint:&Paint)->Vec<Stroke>{self.render_at(paint,190.)}
-    /// `grain`: how many squares of a pattern fit across the model.
-    pub fn render_at(&self,paint:&Paint,grain:f32)->Vec<Stroke>{
+    pub fn render(&self,paint:&Paint)->Vec<Stroke>{self.render_at(paint,190.,1.)}
+    /// `grain`: how many squares of a pattern fit across the model. `zoom`: how close it is seen,
+    /// for the edges of the fills.
+    pub fn render_at(&self,paint:&Paint,grain:f32,zoom:f32)->Vec<Stroke>{
         let mut out=vec![];
-        self.fills(paint,grain,&mut out);
+        self.fills(paint,grain,zoom.max(1.),&mut out);
         let mut rng=0u32;
         for s in &paint.strokes{
             for h in hairs(&self.mesh,s).iter(){
@@ -584,7 +585,8 @@ impl View{
             let t=m.tri(i);
             let q=t.map(|p|[p[0],p[1]]);
             let k=bbox(&q);
-            (k[0]<=b[2]&&k[2]>=b[0]&&k[1]<=b[3]&&k[3]>=b[1]).then_some((i,q,k,t.map(|p|p[2])))
+            // A shut mouth is thinner than what its middle is measured on.
+            (k[0]<=b[2]&&k[2]>=b[0]&&k[1]<=b[3]+0.1&&k[3]>=b[1]-0.1).then_some((i,q,k,t.map(|p|p[2])))
         }).collect();
         // A place on one flank.
         let on=|p:P2,side:f32|->Option<(V3,bool)>{
@@ -614,7 +616,7 @@ impl View{
         let ahead=|p:P2|->Option<[V3;2]>{Some([edge(p,-1.)?,edge(p,1.)?])};
         let open=|a:[V3;2],up:P2|(a[1][0]-a[0][0])*up[1]-(a[1][1]-a[0][1])*up[0]< -0.3*(up[0].hypot(up[1]));
         let front=m.sideways&&{
-            let (y,h)=((b[1]+b[3])*0.5,((b[3]-b[1])*0.2).max(0.02));
+            let (y,h)=((b[1]+b[3])*0.5,((b[3]-b[1])*0.2).max(0.05));
             match (ahead([b[2],y]),ahead([b[2],y+h])){(Some(a),Some(c))=>open(a,[c[0][0]-a[0][0],c[0][1]-a[0][1]]),_=>false}
         };
         let lap=(width*0.2).clamp(0.05,0.4);
@@ -678,7 +680,7 @@ impl View{
         out
     }
     /// Flat colours, laid as touching horizontal lines.
-    fn fills(&self,paint:&Paint,grain:f32,out:&mut Vec<Stroke>){
+    fn fills(&self,paint:&Paint,grain:f32,zoom:f32,out:&mut Vec<Stroke>){
         if paint.fills.is_empty(){return}
         let (m,r)=(&self.mesh,&self.raster);
         let base:HashMap<u32,usize>=paint.fills.iter().enumerate().filter(|(_,f)|f.line.is_none()).map(|(i,f)|(f.piece,i)).collect();
@@ -697,11 +699,11 @@ impl View{
             Some((i+1,line,b,near))
         }).collect();
         let cell=1./r.scale;
-        let step=((0.9/cell).ceil() as usize).max(2);
+        let step=((0.9/zoom/cell).ceil() as usize).max(if zoom>1.5{1}else{2});
         // Rows overlap by a full pixel (no stripes) and stop short of the outline above
         // and below by what they stick out.
-        let width=step as f32*cell*1.15+1.1;
-        let margin=((width*0.5-0.9)/cell).round().max(0.) as usize;
+        let width=step as f32*cell*1.15+1.1/zoom;
+        let margin=((width*0.5-0.9/zoom)/cell).round().max(0.) as usize;
         // What a pixel is painted with: a detail, or else the shape it is on.
         let code=|x:usize,y:usize,id:u32|->usize{
             let t=id as usize-1;

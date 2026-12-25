@@ -906,7 +906,7 @@ fn joined_contours(lines:&Lines)->(Lines,Vec<bool>){
 fn robot_joints_hide_overlapping_caps(){
     let lines=crate::anatomy::lantern();
     let mut o=crate::sketch::fit(&lines).unwrap();
-    o.anatomy=crate::anatomy::Anatomy::preset(1).normalized(&lines);
+    o.anatomy=crate::anatomy::lantern_bones().normalized(&lines);
     let (front,joined)=joined_contours(&o.ink);
     for i in [0,4,7,8,9,10,11,12,13,14,15]{assert!(joined[i],"part {i}");}
     for i in [1,2,3,5,6]{assert!(front.contains(&o.ink[i]));}

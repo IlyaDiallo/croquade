@@ -310,7 +310,7 @@ pub(super) fn add(o:&Object3D,list:&[Piece],half:&dyn Fn(P2)->f32,s:&mut Solid){
             if !arms{s.extra.push((b,if k==0{host}else{b-1}));}
         }}
         s.arms|=arms;
-        let mask=|flank:usize|(0..p.bends()).map(|k|(1 as Mask)<<p.bone(arms,if p.middle{0}else{flank},k)).sum::<Mask>();
+        let mask=|flank:usize|(0..p.bends()).map(|k|p.bone(arms,if p.middle{0}else{flank},k)).collect::<Mask>();
         let extent=shapes.iter().flat_map(|s|s.0.b).map(f32::abs).fold(1.,f32::max)*2.1;
         let mut paper=Raster::new([-extent*0.5;2],extent,500);
         let first=s.parts.len();

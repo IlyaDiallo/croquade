@@ -229,7 +229,7 @@ fn first_case_looks_like_the_next_ones(){
     // A model of one's own can be looked at too: CROQUADE_MODELE=file.gltf
     let mut list=vec![("automate".to_string(),{
         let mut pad=SketchPad::blank();
-        pad.start([crate::anatomy::lantern(),vec![]],1,false);
+        pad.start([crate::anatomy::lantern(),vec![]],1,false);pad.anatomy=crate::anatomy::lantern_bones();
         pad.try_brushes();pad.generate();
         pad.preview.unwrap()
     })];
@@ -423,7 +423,7 @@ fn models_are_ready_in_every_case(){
     };
     // Storyboard: the pencil was in use, a new case still gives a model to move.
     app.tool=Tool::Pen;s.play(&mut app,vec![]);
-    s.click(&mut app,"✚ Nouvelle case après celle-ci");
+    s.click(&mut app,"✚ Case après");
     assert_eq!(app.project.panels.len(),2);assert!(ready(&app));
     move_it(&mut s,&mut app);
     assert_eq!(app.project.panels[0].sketch.objects[0].pos,rex.pos);

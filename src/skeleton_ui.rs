@@ -116,8 +116,10 @@ impl SketchPad{
             // Seen a second time, a little behind: it is on both flanks.
             if b.both{let d=Vec2::new(-5.,-3.);painter.line_segment([p+d,q+d],egui::Stroke::new(1.,color.gamma_multiply(0.45)));}
         }
-        let r=if working{6.}else{4.};
+        let small:Vec<usize>=a.bones.iter().filter(|b|b.fold.is_some()).map(|b|b.to).collect();
         for (i,p) in a.points.iter().enumerate(){
+            // Fingers are close together.
+            let r=if working{6.}else{4.}*if small.contains(&i){0.6}else{1.};
             let head=skull.is_some_and(|k|a.bones[k].from==i||a.bones[k].to==i);
             painter.circle_filled(pos(*p),r,Color32::WHITE);
             painter.circle_stroke(pos(*p),r,egui::Stroke::new(2.,if head{ACCENT}else{blue}));
@@ -246,6 +248,11 @@ pub(super) fn panel(ui:&mut Ui,pad:&mut SketchPad){
         let once=if side{pad.once()}else{[true;2]};
         if ui.add_enabled(once==[true;2],egui::Button::new("Ajouter / supprimer des os")).on_hover_text("Ce squelette devient le vôtre : vous changez ses os un par un")
             .on_disabled_hover_text("Possible quand le profil montre une seule patte avant et une seule patte arrière : l’autre flanc les reprend").clicked(){pad.loosen();}
+        if ui.add_enabled(once==[true;2],egui::Button::new("✋ Ajouter des doigts")).on_hover_text("Main, pied, patte : choisissez ensuite le dernier os du membre")
+            .on_disabled_hover_text("Possible quand le profil montre une seule patte avant et une seule patte arrière : l’autre flanc les reprend").clicked(){
+            pad.loosen();
+            pad.message="Cliquez sur le dernier os d’un membre (main, pied, patte), puis réglez ses doigts à gauche.".into();
+        }
         return
     }
     ui.horizontal_wrapped(|ui|{
@@ -265,6 +272,9 @@ pub(super) fn panel(ui:&mut Ui,pad:&mut SketchPad){
         let edit=ui.add(egui::TextEdit::singleline(&mut name).char_limit(32).desired_width(170.).hint_text("Nom de l’os"));
         if edit.gained_focus(){pad.checkpoint();}
         if edit.changed(){pad.anatomy.bones[b].name=name;}
+        super::digits::panel(ui,pad,b);
+        // The fingers may have been made again.
+        let b=pad.bench.picked.unwrap_or(0).min(pad.anatomy.bones.len()-1);
         if b==0{ui.small("L’os principal : le modèle entier bouge avec lui.");}
         else{
             if side{

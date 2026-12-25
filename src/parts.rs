@@ -150,6 +150,7 @@ impl SketchPad{
         self.show_part(at);
     }
     pub(super) fn show_part(&mut self,k:usize){
+        if k!=self.part{self.eyes.at[eyes::PART]=Default::default();}
         self.tab=APART;self.part=k;self.preview=None;self.picked=None;self.pull=None;self.above=None;self.message.clear();
         self.tool=if self.piece().is_some_and(|w|w.lines.is_empty()){0}else{MODIFY};
     }
@@ -167,10 +168,31 @@ impl SketchPad{
     pub(super) fn start_sheet(&mut self,k:usize){
         let (name,views,kind,side)=sheets().swap_remove(k);
         self.start(views,kind,side);
+        if name=="Automate"{
+            self.anatomy=crate::anatomy::lantern_bones();
+            // Under the visor.
+            let mut m=crate::mouth::Mouth::new(false);
+            m.at=[150.,63.];m.size=11.;
+            self.mouth=Some(m);
+        }
+        if name=="Chat"{
+            let (_,anatomy,mouth)=crate::anatomy::cat();
+            self.anatomy=anatomy;
+            self.jaw(mouth,0.6,5,0.3);
+        }
         if name!="Oiseau"{return}
         let (_,anatomy,parts)=bird();
         self.anatomy=anatomy;
         if let Some(s)=&mut self.side{s.pieces=parts;s.set(4,crate::solid::profile::FOLD);}
+        // The beak opens, without teeth.
+        self.jaw(vec![[264.,127.],[254.,125.5],[245.,125.],[236.,125.5]],0.5,0,0.);
+    }
+    /// A jaw placed on a sample: its line, how far it opens, its teeth.
+    fn jaw(&mut self,line:Vec<[f32;2]>,most:f32,fangs:u8,bite:f32){
+        let mut m=crate::mouth::Mouth::new(true);
+        crate::mouth::settle(&mut m,&self.views[0],self.head_spots(),true);
+        m.at=line[0];m.line=line;m.most=most;m.fangs=fangs;m.bite=bite;m.low.clear();m.drawn=0.;
+        self.mouth=Some(m);
     }
     fn seat(&mut self)->f32{
         self.object().ok().and_then(|o|crate::solid::build(&o)).and_then(|s|s.seats.get(self.part).copied()).unwrap_or(0.)
@@ -256,9 +278,9 @@ impl SketchPad{
         }
     }
     /// Slides a part along the body.
-    pub(super) fn hook_input(&mut self,ui:&Ui,resp:&Response,sheet:&dyn Fn(Pos2)->[f32;2]){
+    pub(super) fn hook_input(&mut self,ui:&Ui,resp:&Response,sheet:&dyn Fn(Pos2)->[f32;2],reach:f32){
         if resp.drag_started(){if let Some(p)=ui.input(|i|i.pointer.press_origin()).map(sheet){
-            let near=self.pieces().iter().enumerate().map(|(k,q)|(k,dist(q.hook,p))).filter(|v|v.1<14.).min_by(|a,b|a.1.total_cmp(&b.1));
+            let near=self.pieces().iter().enumerate().map(|(k,q)|(k,dist(q.hook,p))).filter(|v|v.1<reach).min_by(|a,b|a.1.total_cmp(&b.1));
             if let Some((k,_))=near{self.part=k;}
             self.pull(What::Hook,p);
             // Pressed elsewhere, the part comes under the pointer.
@@ -273,8 +295,9 @@ impl SketchPad{
         let (r,resp)=ui.allocate_exact_size(size,if self.tool>=MODIFY{Sense::click_and_drag()}else{Sense::drag()});
         let painter=ui.painter_at(r);
         painter.rect_filled(r,0.,Color32::WHITE);
+        let resp=self.look(ui,resp,r,eyes::PART,true);
         let s=(r.height()-20.)/320.;
-        let origin=r.center()-Vec2::new(150.,160.)*s;
+        let (origin,s)=self.eyes.at[eyes::PART].seen(r,(r.center()-Vec2::new(150.,160.)*s,s));
         let pos=|p:[f32;2]|origin+Vec2::new(p[0],p[1])*s;
         let sheet=|p:Pos2|{let q=(r.clamp(p)-origin)/s;[q.x,q.y]};
         self.receive_image(ui.ctx());

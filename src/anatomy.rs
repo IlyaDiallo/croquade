@@ -11,7 +11,7 @@ pub const LINKS:[(usize,usize);4]=[(2,4),(2,7),(0,10),(0,13)];
 pub const INSECT:usize=4;
 pub const OWN:usize=5;
 /// Most bones in one of them, each of them possibly on both flanks.
-pub const MOST:usize=32;
+pub const MOST:usize=128;
 /// One bone of a skeleton that can be changed.
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 pub struct Bone{
@@ -24,7 +24,13 @@ pub struct Bone{
     /// Drawn once on a profile, it is found again on the other flank.
     #[serde(default)]
     pub both:bool,
+    /// A finger bone: around which line it folds, measured along the bone, across it in the page
+    /// and through the page. Its length tells how much it folds.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub fold:Option<V3>,
 }
+/// Bones that were possible at first: the numbers of their joints never change.
+const FEW:usize=32;
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Default)]
 pub struct Anatomy {
     pub kind:usize,
@@ -34,13 +40,21 @@ pub struct Anatomy {
 }
 /// The joint of a bone of a free skeleton. The numbers in between belong to the parts drawn
 /// apart, and each bone keeps its own when others are added after it.
-pub fn slot(bone:usize)->usize{if bone<16{bone}else{48+bone}}
+pub fn slot(bone:usize)->usize{if bone<16{bone}else if bone<FEW{48+bone}else{80+FEW+(bone-FEW)*2}}
 /// The same on the far flank.
-pub fn far(bone:usize)->usize{80+bone}
-pub const SLOTS:usize=80+MOST;
+pub fn far(bone:usize)->usize{if bone<FEW{80+bone}else{81+FEW+(bone-FEW)*2}}
+pub const SLOTS:usize=80+FEW+(MOST-FEW)*2;
+/// The three joints of the tail of the four-legged skeleton: the numbers that its bones take
+/// when it becomes a free one with all its legs.
+pub const TAILS:[usize;3]=[64,65,66];
+pub const TAIL_NAMES:[&str;3]=["Queue","Milieu de la queue","Bout de la queue"];
+/// Points of the ready-made skeletons, and of the one that has a tail.
+const PLAIN:usize=21;
+const TAILED:usize=PLAIN+4;
 /// Which bone a joint belongs to, and whether it is the far one.
 pub fn unslot(joint:usize)->Option<(usize,bool)>{
-    match joint{0..=15=>Some((joint,false)),64..=79=>Some((joint-48,false)),80..=111=>Some((joint-80,true)),_=>None}
+    match joint{0..=15=>Some((joint,false)),64..=79=>Some((joint-48,false)),80..=111=>Some((joint-80,true)),
+        112..SLOTS=>Some((FEW+(joint-112)/2,joint%2==1)),_=>None}
 }
 fn seg_near(p:[f32;2],a:[f32;2],b:[f32;2])->f32{
     let d=[b[0]-a[0],b[1]-a[1]];
@@ -57,6 +71,10 @@ impl Anatomy{
     /// Same bones hung the same way: the poses still mean something.
     pub fn alike(&self,o:&Self)->bool{
         self.kind==o.kind&&self.bones.len()==o.bones.len()&&self.bones.iter().zip(&o.bones).all(|(a,b)|a.on==b.on&&a.both==b.both)
+    }
+    /// The same bones, then others: a pose of the first ones is still good.
+    pub fn extends(&self,o:&Self)->bool{
+        self.kind==o.kind&&o.free()&&self.bones.len()>o.bones.len()&&self.bones.iter().zip(&o.bones).all(|(a,b)|a.on==b.on&&a.both==b.both)
     }
     pub fn ends(&self,bone:usize)->[[f32;2];2]{let b=&self.bones[bone];[self.points[b.from],self.points[b.to]]}
     /// Bones that hang one from the other on a flank, each group with the first one of them.
@@ -84,7 +102,7 @@ impl Anatomy{
         self.points.push(to);
         let n=self.bones.len();
         let name=(n+1..).map(|k|format!("Os {k}")).find(|s|self.bones.iter().all(|b|b.name!=*s)).unwrap();
-        self.bones.push(Bone{name,from,to:self.points.len()-1,on,both:self.bones[on].both});
+        self.bones.push(Bone{name,from,to:self.points.len()-1,on,both:self.bones[on].both,fold:None});
         Some(n)
     }
     /// The bone and everything that hangs from it.
@@ -136,7 +154,7 @@ impl Anatomy{
         for (name,on,both,[x,y,u,v]) in list{
             let from=a.points.iter().position(|p|p==&[*x,*y]).unwrap_or_else(||{a.points.push([*x,*y]);a.points.len()-1});
             a.points.push([*u,*v]);
-            a.bones.push(Bone{name:(*name).into(),from,to:a.points.len()-1,on:*on,both:*both});
+            a.bones.push(Bone{name:(*name).into(),from,to:a.points.len()-1,on:*on,both:*both,fold:None});
         }
         a
     }
@@ -177,8 +195,12 @@ impl Anatomy{
             let mut name=self.label(i,human[i]).to_owned();
             if both{for w in [" gauches"," gauche"," proche"]{name=name.trim_end_matches(w).into();}}
             place[i]=a.bones.len();
-            a.bones.push(Bone{name,from:i,to:END[i],on:place[PARENT[i]],both});
+            a.bones.push(Bone{name,from:i,to:END[i],on:place[PARENT[i]],both,fold:None});
         }
+        if self.tail().is_some(){for (k,name) in TAIL_NAMES.into_iter().enumerate(){
+            let on=if k==0{0}else{a.bones.len()-1};
+            a.bones.push(Bone{name:name.into(),from:PLAIN+k,to:PLAIN+k+1,on,both:false,fold:None});
+        }}
         a.tidy();
         a
     }
@@ -203,7 +225,21 @@ impl Anatomy{
 }
 
 impl Anatomy {
-    pub fn active(&self)->bool{self.points.len()==21 && (1..=3).contains(&self.kind)||self.free()}
+    pub fn active(&self)->bool{self.points.len()==PLAIN && (1..=3).contains(&self.kind)||self.points.len()==TAILED&&self.kind==2||self.free()}
+    /// Where the tail of a four-legged skeleton turns, from the body to its tip.
+    pub fn tail(&self)->Option<[[f32;2];4]>{
+        (self.kind==2&&self.bones.is_empty()&&self.points.len()==TAILED).then(||[0,1,2,3].map(|k|self.points[PLAIN+k]))
+    }
+    pub fn set_tail(&mut self,tail:[[f32;2];4]){
+        if self.kind!=2||!self.bones.is_empty()||self.points.len()<PLAIN{return}
+        self.points.truncate(PLAIN);self.points.extend(tail);
+    }
+    /// The bones of a ready-made skeleton as pairs of points, with what joins them.
+    pub fn segments(&self)->Vec<(usize,usize)>{
+        let mut v:Vec<(usize,usize)>=END.into_iter().enumerate().chain(LINKS).collect();
+        if self.tail().is_some(){v.push((0,PLAIN));v.extend((PLAIN..TAILED-1).map(|k|(k,k+1)));}
+        v
+    }
     /// Where a bone turns.
     pub fn point(&self,i:usize)->V3{
         let i=if self.free(){self.bones[i].from}else{i};
@@ -232,10 +268,11 @@ impl Anatomy {
     }
     pub fn preset(kind:usize)->Self{
         let points=match kind {
-            1=>vec![[150.,171.],[150.,138.],[150.,92.],[150.,75.],
-                [185.,95.],[199.,136.],[207.,176.],[115.,95.],[101.,136.],[93.,176.],
-                [169.,175.],[174.,232.],[175.,286.],[131.,175.],[126.,232.],[125.,286.],
-                [150.,26.],[213.,196.],[87.,196.],[191.,298.],[109.,298.]],
+            // The joints of the mannequin that Croquade once offered, standing on the sheet.
+            1=>vec![[150.,159.],[150.,134.],[150.,72.],[150.,55.5],
+                [182.4,77.],[185.3,129.],[186.7,169.5],[117.6,77.],[114.7,129.],[113.3,169.5],
+                [164.4,160.],[163.3,223.],[162.8,284.5],[135.6,160.],[136.7,223.],[137.2,284.5],
+                [150.,24.],[187.,190.],[113.,190.],[165.5,297.],[134.5,297.]],
             2=>vec![[73.,157.],[146.,143.],[205.,131.],[238.,98.],
                 [213.,157.],[201.,216.],[214.,280.],[181.,150.],[164.,210.],[162.,268.],
                 [77.,171.],[101.,218.],[82.,282.],[51.,166.],[50.,213.],[28.,269.],
@@ -257,11 +294,15 @@ impl Anatomy {
             v
         };
         let points=match kind{
-            1=>both([[150.,171.],[150.,138.],[149.,95.],[150.,76.]],[[149.,97.],[145.,136.],[156.,174.],[162.,194.]],
-                [[150.,175.],[153.,230.],[147.,284.],[168.,297.]],[153.,26.]),
+            1=>both([[150.,159.],[150.,134.],[150.,72.],[149.5,55.5]],[[150.,77.],[148.6,129.],[150.7,169.5],[152.,190.]],
+                [[150.,160.],[150.,223.],[148.6,284.5],[170.,296.]],[151.,24.]),
             3=>both([[108.,205.],[136.,185.],[170.,160.],[188.,128.]],[[165.,165.],[132.,190.],[96.,212.],[66.,226.]],
                 [[146.,218.],[152.,248.],[146.,282.],[168.,293.]],[206.,62.]),
-            _=>return Self::preset(kind)
+            _=>{
+                let mut a=Self::preset(kind);
+                a.set_tail([[53.,137.],[29.,126.],[15.,94.],[12.,66.]]);
+                return a
+            }
         };
         Self{kind,points,bones:vec![]}
     }
@@ -388,6 +429,51 @@ pub fn lantern()->Lines{
     lines
 }
 
+/// The skeleton of the sample robot.
+pub fn lantern_bones()->Anatomy{
+    Anatomy{kind:1,points:vec![[150.,171.],[150.,138.],[150.,92.],[150.,75.],
+        [185.,95.],[199.,136.],[207.,176.],[115.,95.],[101.,136.],[93.,176.],
+        [169.,175.],[174.,232.],[175.,286.],[131.,175.],[126.,232.],[125.,286.],
+        [150.,26.],[213.,196.],[87.,196.],[191.,298.],[109.,298.]],bones:vec![]}
+}
+
+/// The sample cat, nose to the right: back, neck and muzzle in one line, slim legs drawn once
+/// for both flanks. With its skeleton, and the line of its mouth from the lips to the hinge of the jaw.
+pub fn cat()->([Lines;2],Anatomy,Vec<[f32;2]>){
+    let flow=crate::solid::pieces::flow;
+    let leg=|path:&[[f32;2]],r:f32|tube(&flow(path),r);
+    let lines=vec![
+        flow(&[[48.,131.],[66.,121.],[92.,119.],[120.,126.],[148.,130.],[172.,122.],[192.,107.],[209.,88.],[218.,66.],[229.,52.],[246.,47.],[262.,51.],[274.,64.],[283.,77.],[296.,84.],[298.,91.],[293.,101.],[280.,109.],[262.,111.],[247.,115.],[237.,128.],[232.,148.],[226.,170.],[210.,180.],[186.,181.],[160.,177.],[136.,178.],[112.,186.],[84.,190.],[58.,183.],[43.,164.],[42.,146.],[48.,131.]]),
+        // Ear.
+        flow(&[[221.,66.],[220.,50.],[223.,33.],[234.,41.],[243.,54.],[234.,66.],[221.,66.]]),
+        // Tail.
+        leg(&[[56.,140.],[34.,129.],[18.,102.],[13.,66.]],6.5),
+        // One hind leg and one front leg: the other flank has the same.
+        leg(&[[77.,166.],[98.,214.],[84.,276.],[88.,291.],[104.,296.]],9.),
+        leg(&[[212.,157.],[203.,214.],[213.,276.],[219.,290.],[235.,294.]],8.5),
+        // Eye and its pupil.
+        flow(&[[250.,71.],[255.,65.5],[262.,65.],[267.,70.5],[262.,75.5],[254.,76.],[250.,71.]]),
+        flow(&[[261.5,66.5],[260.3,70.5],[261.5,74.5]]),
+    ];
+    // From the front: a slender animal, small ears apart.
+    let half=[[0.,47.],[15.,50.],[24.,62.],[25.,78.],[19.,95.],[15.,108.],[19.,128.],[25.,150.],[25.,172.],[15.,186.],[0.,189.]];
+    let mut ring:Vec<[f32;2]>=half.iter().map(|p|[150.+p[0],p[1]]).collect();
+    ring.extend(half.iter().rev().skip(1).map(|p|[150.-p[0],p[1]]));
+    let mut front=vec![flow(&ring)];
+    for s in [-1.,1.]{
+        let p=|x:f32,y:f32|[150.+x*s,y];
+        front.push(flow(&[p(7.,60.),p(12.,46.),p(19.,33.),p(24.,46.),p(24.,64.),p(15.,64.),p(7.,60.)]));
+        front.push(tube(&[p(15.,160.),p(15.,220.),p(15.,296.)],9.));
+    }
+    let points=vec![[73.,157.],[146.,151.],[205.,136.],[232.,96.],
+        [212.,157.],[203.,214.],[213.,276.],[212.,157.],[203.,214.],[213.,276.],
+        [77.,166.],[98.,214.],[84.,276.],[77.,166.],[98.,214.],[84.,276.],
+        [276.,78.],[235.,294.],[235.,294.],[104.,296.],[104.,296.],
+        [56.,140.],[34.,129.],[18.,102.],[13.,66.]];
+    ([lines,front],Anatomy{kind:2,points,bones:vec![]},vec![[297.,91.5],[287.,94.],[275.,94.],[262.,90.]])
+}
+
+/// A first sketch of an animal, for the checks.
 pub fn quadruped()->Lines{
     vec![
         vec![[48.,129.],[89.,118.],[147.,131.],[188.,112.],[211.,88.],[219.,61.],[221.,33.],[236.,54.],[250.,49.],[270.,58.],[280.,78.],[297.,84.],[285.,102.],[244.,107.],[231.,145.],[228.,171.],[194.,183.],[137.,179.],[97.,188.],[61.,185.],[42.,163.],[48.,129.]],
@@ -417,7 +503,7 @@ fn pose_guides_follow_their_own_rig(){
     for kind in 1..=3{
         let lines=match kind {1=>lantern(),2=>quadruped(),_=>crate::sketch::owl()[0].clone()};
         let mut o=crate::sketch::fit(&lines).unwrap();
-        o.anatomy=Anatomy::preset(kind).normalized(&lines);
+        o.anatomy=if kind==1{lantern_bones()}else{Anatomy::preset(kind)}.normalized(&lines);
         if kind==3{o.profile=crate::sketch::owl()[1].clone();}
         o.size=43.;
         let before=o.joint_handles(&cam);

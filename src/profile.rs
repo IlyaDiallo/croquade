@@ -3,7 +3,15 @@
 //! flank (leg, ear, wing, eye) is found again on the other one. A front view, when there is
 //! one, gives the widths.
 use super::*;
+use crate::anatomy::TAILS;
 use serde::{Deserialize,Serialize};
+
+/// The joints of the tail together.
+const TAIL:Mask=Mask::low(7<<TAILS[0]);
+/// The back and the neck, the head, or all of them.
+const BACK:Mask=Mask::low(7);
+const SKULL:Mask=Mask::low(8);
+const SPINE:Mask=Mask::low(15);
 
 /// Where a shape of the profile goes.
 pub const AUTO:u8=0;
@@ -142,6 +150,31 @@ fn legs(o:&Object3D,s:&Shape)->Option<(Shape,Vec<Shape>)>{
     list.iter().all(|l|l.area<most*body.area).then_some((body,list))
 }
 
+/// How much of a shape is along the tail of the skeleton rather than along its other bones.
+fn on_tail(o:&Object3D,s:&Shape)->f32{
+    let (Some(t),Some((a,z)))=(o.anatomy.tail(),bones(o)) else{return 0.};
+    let at=|p:P2|[p[0],p[1],0.];
+    let mine=s.poly.iter().map(|p|mix2(*p,s.c,if s.axis.is_some(){0.}else{0.3})).filter(|p|{
+        let tail=(0..3).map(|k|seg_dist(*p,at(t[k]),at(t[k+1]))).fold(f32::MAX,f32::min);
+        (0..16).all(|i|seg_dist(*p,a[i],z[i])>tail)
+    }).count();
+    mine as f32/s.poly.len() as f32
+}
+/// The tail of a four-legged animal drawn as a tube behind its body: four points along it.
+pub fn tail(o:&Object3D)->Option<[P2;4]>{
+    let p=plan(o)?;
+    let body=p.order[0];
+    let b=p.shapes[body].b;
+    p.order.iter().skip(1).filter(|&&i|p.side[i]==Side3::Middle&&p.parent[i]==body).filter_map(|&i|{
+        let s=&p.shapes[i];
+        let mut axis=s.axis.as_ref()?.0.clone();
+        let from=root(s,&p.shapes[body]);
+        if dist(axis[32],from)<dist(axis[0],from){axis.reverse();}
+        // It begins at the back and goes further back, or up.
+        ((from[0]-b[0])/(b[2]-b[0])<0.3&&(axis[32][0]<from[0]+0.1*(b[2]-b[0]))).then_some((s.area,[0,11,22,32].map(|k|[axis[k][0],axis[k][1]])))
+    }).max_by(|a,b|a.0.total_cmp(&b.0)).map(|v|v.1)
+}
+
 /// The profile with its outlines in one piece, and what was chosen for each.
 fn whole(o:&Object3D)->(Lines,FromSide){
     let mut choice=o.side.clone().unwrap_or_default();
@@ -231,6 +264,7 @@ fn plan(o:&Object3D)->Option<Plan>{
         let v=o.anatomy.covered(&|p|contains(&shapes[i].poly,p),shapes[i].b,&every);
         v.iter().max_by(|a,b|a.1.total_cmp(&b.1)).is_some_and(|b|b.0>0&&b.1>0.45&&!o.anatomy.bones[b.0].both)
     }).collect();
+    let apart:Vec<bool>=(0..n).map(|i|apart[i]||active&&i!=body&&!shapes[i].cut&&place(&shapes[i])==AUTO&&on_tail(o,&shapes[i])>0.6).collect();
     for i in 0..n{if apart[i]{hangs[i]=false;}}
     let limbed=|i:usize|free&&place(&shapes[i])==AUTO&&shares(&shapes[i])[0]<0.35;
     // A foot drawn on its own is not a leg: it goes with the one it ends.
@@ -476,17 +510,20 @@ impl Front{
             cuts.iter().find(|c|c.0<=0.&&c.1>=0.).or(cuts.last()).map(|c|c.0.abs().max(c.1.abs()))
         }).reduce(f32::max)
     }
-    /// Distance from the middle of something on a flank, at height `y`.
-    fn away(&self,s:&Shape,y:f32)->Option<f32>{
-        let own=self.side.shapes.iter().filter(|p|{
+    /// The same thing of a flank, as the front view shows it.
+    fn own(&self,s:&Shape)->Option<&Shape>{
+        self.side.shapes.iter().filter(|p|{
             let w=p.b[2]-p.b[0];
             let common=s.b[3].min(p.b[3])-s.b[1].max(p.b[1]);
             p.c[0].abs()>0.3*w&&common>0.45*(s.b[3].max(p.b[3])-s.b[1].min(p.b[1]))
         }).min_by(|a,b|{
             let off=|p:&Shape|(p.b[1]-s.b[1]).abs()+(p.b[3]-s.b[3]).abs()+0.6*(s.thick/p.thick).ln().abs();
             off(a).total_cmp(&off(b))
-        });
-        if let Some(p)=own{
+        })
+    }
+    /// Distance from the middle of something on a flank, at height `y`.
+    fn away(&self,s:&Shape,y:f32)->Option<f32>{
+        if let Some(p)=self.own(s){
             let q=p.b[1]+(y-s.b[1])/(s.b[3]-s.b[1])*(p.b[3]-p.b[1]);
             return Some(span(&p.poly,q).map_or(p.c[0],|v|(v.0+v.1)*0.5).abs())
         }
@@ -544,7 +581,7 @@ pub fn build(o:&Object3D)->Option<Solid>{
             Some(k)=>carried(o,&shapes[i],&limbs[k],None),
             None=>carried(o,&shapes[i],&middle,trunk.filter(|_|i!=order[0]))
         };
-        v.into_iter().map(|b|(1 as Mask)<<if flank==1&&o.anatomy.bones[b].both{far(b)}else{slot(b)}).sum::<Mask>().max(1)
+        v.into_iter().map(|b|if flank==1&&o.anatomy.bones[b].both{far(b)}else{slot(b)}).collect::<Mask>().or_main()
     };
     let strength=o.profile_strength.unwrap_or(1.).clamp(0.,1.);
     let front=(strength>0.&&!o.profile.is_empty()).then(||Front{side:Side::new(&weld(&o.profile,|_|false).0)}).filter(|f|!f.side.shapes.is_empty());
@@ -569,15 +606,22 @@ pub fn build(o:&Object3D)->Option<Solid>{
         }
         head/all
     };
-    let mut masks=vec![1 as Mask;shapes.len()];
+    let mut masks=vec![Mask::low(1);shapes.len()];
     for &i in order.iter().filter(|&&i|side[i]==Side3::Middle){
         let s=&shapes[i];
-        let on=if parent[i]==usize::MAX{0}else{masks[parent[i]]};
+        let on=if parent[i]==usize::MAX{Mask::default()}else{masks[parent[i]]};
         if free{masks[i]=borne(i,0);}
         if active{
             // A head drawn in one line with the body still turns.
             let whole=i==order[0]&&share(s,0.)>0.06;
-            let h=share(s,0.4);masks[i]=if whole{15}else if on==8||i!=order[0]&&h>0.6{8}else if h<0.12{7}else{15};}
+            let h=share(s,0.4);
+            let on=on&!TAIL;
+            masks[i]=if i!=order[0]&&(on.is_empty()||on_tail(o,s)>0.5){TAIL}else if whole{SPINE}else if on==SKULL||i!=order[0]&&h>0.6{SKULL}else if h<0.12{BACK}else{SPINE};
+            // Drawn in one line with the body, the tail still turns.
+            if let Some(t)=o.anatomy.tail().filter(|_|i==order[0]){
+                if (0..24).filter(|k|contains(&s.poly,mix2(t[k/8],t[k/8+1],(*k%8) as f32/8.+0.06))).count()>14{masks[i]|=TAIL;}
+            }
+        }
         let (verts,tris,axis)=if let Some((axis,radii))=&s.axis{
             let path:Vec<V3>=axis.iter().map(|p|[p[0],p[1],0.]).collect();
             let (v,t)=sweep(&path,radii);(v,t,path)
@@ -631,6 +675,26 @@ pub fn build(o:&Object3D)->Option<Solid>{
             let (mut v,t)=inflate(&s.poly,o.roundness);
             let k=if ear{0.4}else{0.75};
             for p in &mut v{p[2]*=k;}
+            // An ear is as wide as it was drawn from the front.
+            if let Some(q)=front.as_ref().filter(|_|ear).and_then(|f|f.own(s)){
+                const ROWS:usize=16;
+                let row=|y:f32|(((y-s.b[1])/(s.b[3]-s.b[1])*ROWS as f32).max(0.) as usize).min(ROWS-1);
+                let mut most=[0f32;ROWS];
+                for p in &v{let r=row(p[1]);most[r]=most[r].max(p[2].abs());}
+                let peak=most.iter().copied().fold(0.01,f32::max);
+                let mut wide=[1f32;ROWS];
+                for r in 0..ROWS{
+                    let y=q.b[1]+(r as f32+0.5)/ROWS as f32*(q.b[3]-q.b[1]);
+                    let w=span(&q.poly,y).map_or(0.,|c|(c.1-c.0)*0.5);
+                    wide[r]=1.+((w/most[r].max(0.25*peak)).clamp(0.5,6.)-1.)*strength;
+                }
+                for _ in 0..2{let old=wide;for r in 0..ROWS{wide[r]=old[r]*0.5+(old[r.saturating_sub(1)]+old[(r+1).min(ROWS-1)])*0.25;}}
+                for p in &mut v{
+                    let f=((p[1]-s.b[1])/(s.b[3]-s.b[1])*ROWS as f32-0.5).clamp(0.,ROWS as f32-1.);
+                    let a=f as usize;let b=(a+1).min(ROWS-1);
+                    p[2]*=wide[a]+(wide[b]-wide[a])*(f-a as f32);
+                }
+            }
             let r=v.iter().map(|p|p[2].abs()).fold(0.,f32::max);
             (v,t,vec![[s.c[0],s.c[1],0.]],r)
         };
@@ -662,13 +726,13 @@ pub fn build(o:&Object3D)->Option<Solid>{
             q[2]=(q[2]-(soft[a]+(soft[b]-soft[a])*(f-a as f32)))*gain(q[1]);
         };
         for q in verts.iter_mut().chain(&mut axis){place(q);}
-        let host=masks[p];
+        let host=if masks[p]==TAIL{TAIL}else{masks[p]&!TAIL};
         let mask=|flank:usize|match limb[i]{
             _ if free=>borne(i,flank),
-            _ if !active=>1,
-            None=>if host==15||host==7{host}else{8},
-            Some(g) if hung=>1<<GROUPS[g+flank][2],
-            Some(g)=>GROUPS[g+flank].iter().map(|b|(1 as Mask)<<b).sum(),
+            _ if !active=>Mask::low(1),
+            None=>if host==SPINE||host==BACK||host==TAIL{host}else{SKULL},
+            Some(g) if hung=>Mask::bit(GROUPS[g+flank][2]),
+            Some(g)=>GROUPS[g+flank].iter().copied().collect(),
         };
         masks[i]=mask(0);
         for flank in 0..2{
@@ -732,5 +796,15 @@ pub fn build(o:&Object3D)->Option<Solid>{
     let mut s=Solid{parts,details,pivots,ends:None,unit:1.,jump:0.85,tips:vec![],extra:vec![],arms:false,base:0,seats:vec![],fold:fold.contains(&true)};
     if free{free_joints(o,&mut s);}
     pieces::add(o,pieces,&half,&mut s);
+    if let Some(t)=o.anatomy.tail().filter(|_|s.parts.iter().any(|p|p.mask.meets(TAIL))){
+        let room=s.pivots.len().max(TAILS[2]+1);
+        s.pivots.resize(room,[0.;3]);s.tips.resize(room,[0.;3]);
+        // The joints before these keep the ends that the skeleton gives them.
+        s.base=pieces::FIRST;
+        for (k,j) in TAILS.into_iter().enumerate(){
+            s.pivots[j]=[t[k][0],t[k][1],0.];s.tips[j]=[t[k+1][0],t[k+1][1],0.];
+            s.extra.push((j,if k==0{0}else{TAILS[k-1]}));
+        }
+    }
     Some(s)
 }
