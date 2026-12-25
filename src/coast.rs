@@ -177,6 +177,8 @@ pub fn example_project()->Project{
         ("La passe","Le chalutier change de cap et rejoint le chenal éclairé.","Le moteur reprend. Le vent retombe.",1,12)
     ].into_iter().enumerate(){
         let mut p=Panel::new(i+1);
+        // A drawing with its own landscape: no ground line across it.
+        p.camera=crate::obj3d::Camera::default();
         p.title=title.into();p.action=action.into();p.dialogue=sound.into();p.shot=shot;
         p.duration=count as f32/6.;
         for j in 0..count{

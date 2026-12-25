@@ -15,11 +15,90 @@ pub struct ExportStatus {
 }
 
 /// Paints a drawing on a picture (scaled to the picture's size).
+#[cfg(test)]
 pub fn render(img: &mut RgbaImage, d: &Drawing, cam: &Camera, ox: u32, oy: u32, w: u32, h: u32) {
+    render_set(img, d, cam, &[], ox, oy, w, h);
+}
+
+/// A filled shape, with soft edges.
+fn fill_shape(img: &mut RgbaImage, pts: &[[f32; 2]], color: [u8; 4], area: [f32; 4]) {
+    const SUB: usize = 4;
+    let y = |f: fn(f32, f32) -> f32, z: f32| pts.iter().map(|p| p[1]).fold(z, f);
+    let y0 = y(f32::min, f32::MAX).max(area[1]).floor() as i64;
+    let y1 = y(f32::max, f32::MIN).min(area[3]).ceil() as i64;
+    let (x0, x1) = (area[0] as usize, area[2] as usize);
+    let mut cov = vec![0f32; x1 - x0];
+    for row in y0..y1 {
+        cov.fill(0.0);
+        for k in 0..SUB {
+            let yy = row as f32 + (k as f32 + 0.5) / SUB as f32;
+            let mut cross: Vec<f32> = (0..pts.len())
+                .filter_map(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                    ((a[1] <= yy) != (b[1] <= yy)).then(|| a[0] + (b[0] - a[0]) * (yy - a[1]) / (b[1] - a[1]))
+                })
+                .collect();
+            cross.sort_by(f32::total_cmp);
+            for c in cross.chunks_exact(2) {
+                let (a, b) = (c[0].max(area[0]), c[1].min(area[2]));
+                if b <= a {
+                    continue;
+                }
+                for x in a as usize..(b.ceil() as usize).min(x1) {
+                    let inside = (b.min(x as f32 + 1.0) - a.max(x as f32)).clamp(0.0, 1.0);
+                    cov[x - x0] += inside / SUB as f32;
+                }
+            }
+        }
+        for (i, c) in cov.iter().enumerate().filter(|(_, c)| **c > 0.0) {
+            let c = c.min(1.0) * color[3] as f32 / 255.0;
+            let px = img.get_pixel_mut((x0 + i) as u32, row as u32);
+            for k in 0..3 {
+                px.0[k] = (px.0[k] as f32 * (1.0 - c) + color[k] as f32 * c).round() as u8;
+            }
+        }
+    }
+}
+
+/// A cell of a faded backdrop: each point of the picture belongs to one cell only.
+fn fill_cell(img: &mut RgbaImage, pts: &[[f32; 2]], color: [u8; 4], area: [f32; 4]) {
+    let (lo, hi) = pts.iter().fold((f32::MAX, f32::MIN), |m, p| (m.0.min(p[1]), m.1.max(p[1])));
+    let near = |v: f32, k: usize| (v.max(area[k]).min(area[k + 2]) - 0.5).ceil().max(0.0) as u32;
+    let c = color[3] as f32 / 255.0;
+    for row in near(lo, 1)..near(hi, 1) {
+        let y = row as f32 + 0.5;
+        let mut x = (f32::MAX, f32::MIN);
+        for i in 0..pts.len() {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            if (a[1] <= y) != (b[1] <= y) {
+                let v = a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]);
+                x = (x.0.min(v), x.1.max(v));
+            }
+        }
+        if x.0 >= x.1 {
+            continue;
+        }
+        for col in near(x.0, 0)..near(x.1, 0) {
+            let px = img.get_pixel_mut(col, row);
+            for k in 0..3 {
+                px.0[k] = (px.0[k] as f32 * (1.0 - c) + color[k] as f32 * c).round() as u8;
+            }
+        }
+    }
+}
+
+/// The same with the backdrops of the scene.
+#[allow(clippy::too_many_arguments)]
+pub fn render_set(img: &mut RgbaImage, d: &Drawing, cam: &Camera, decor: &[crate::stage::Plane], ox: u32, oy: u32, w: u32, h: u32) {
     let scale = w as f32 / CANVAS_W;
-    let _ = h;
-    for s in &d.visible_strokes(cam) {
+    for s in &crate::stage::picture(d, cam, decor) {
         if s.pts.is_empty() {
+            continue;
+        }
+        if s.width <= 0.0 {
+            let pts: Vec<[f32; 2]> = s.pts.iter().map(|p| [ox as f32 + p[0] * scale, oy as f32 + p[1] * scale]).collect();
+            let fill = if s.width < 0. { fill_cell } else { fill_shape };
+            fill(img, &pts, s.color, [ox as f32, oy as f32, (ox + w) as f32, (oy + h) as f32]);
             continue;
         }
         let r = (s.width * scale * 0.5).max(0.5);
@@ -100,10 +179,32 @@ pub fn white(w: u32, h: u32) -> RgbaImage {
     RgbaImage::from_pixel(w, h, Rgba([255, 255, 255, 255]))
 }
 
+#[cfg(test)]
 pub fn render_image(d: &Drawing, cam: &Camera, w: u32) -> RgbaImage {
+    render_scene(d, cam, &[], w)
+}
+
+#[cfg(test)]
+pub fn render_scene(d: &Drawing, cam: &Camera, decor: &[crate::stage::Plane], w: u32) -> RgbaImage {
     let h = (w as f32 * CANVAS_H / CANVAS_W).round() as u32;
     let mut img = white(w, h);
-    render(&mut img, d, cam, 0, 0, w, h);
+    render_set(&mut img, d, cam, decor, 0, 0, w, h);
+    img
+}
+
+/// One image of the film.
+pub fn render_shot(p: &Project, shot: crate::model::Shot, w: u32) -> RgbaImage {
+    let d = p.drawing_for(shot).unwrap_or_default();
+    let h = (w as f32 * CANVAS_H / CANVAS_W).round() as u32;
+    let mut img = white(w, h);
+    if let Some(s) = p.panels.get(shot.panel).and_then(|p| p.still.as_ref()) {
+        s.lay(&mut img, [0, 0, w, h]);
+    }
+    render_set(&mut img, &d, &p.camera_for(shot), &p.decor_for(shot), 0, 0, w, h);
+    if let Some(v) = p.veil_for(shot) {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        fill_cell(&mut img, &[[0., 0.], [w, 0.], [w, h], [0., h]], v.color, [0., 0., w, h]);
+    }
     img
 }
 
@@ -170,8 +271,7 @@ fn export_video(p: &Project, width: u32, status: &Arc<Mutex<ExportStatus>>) -> R
     let mut last: Option<(crate::model::Shot, RgbaImage)> = None;
     for (i, shot) in seq.iter().enumerate() {
         if !matches!(&last, Some((s, _)) if s == shot) {
-            let d = p.drawing_for(*shot).map(|d| d.into_owned()).unwrap_or_default();
-            last = Some((*shot, render_image(&d, &p.camera_for(*shot), w)));
+            last = Some((*shot, render_shot(p, *shot, w)));
         }
         if let Some((_, img)) = &last {
             mp4.push(img)?;
@@ -209,8 +309,7 @@ fn export_gif(
     enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
     let total = groups.len();
     for (i, (shot, n)) in groups.iter().enumerate() {
-        let d = p.drawing_for(*shot).map(|d| d.into_owned()).unwrap_or_default();
-        let img = render_image(&d, &p.camera_for(*shot), width);
+        let img = render_shot(p, *shot, width);
         let delay = Delay::from_numer_denom_ms(1000 * n, p.fps.max(1));
         enc.encode_frame(Frame::from_parts(img, 0, 0, delay))
             .map_err(|e| e.to_string())?;
@@ -236,8 +335,7 @@ fn export_png(
         let img = match &last {
             Some((s, img)) if s == shot => img.clone(),
             _ => {
-                let d = p.drawing_for(*shot).map(|d| d.into_owned()).unwrap_or_default();
-                render_image(&d, &p.camera_for(*shot), width)
+                render_shot(p, *shot, width)
             }
         };
         img.save(dir.join(format!("image_{:04}.png", i + 1)))
@@ -278,7 +376,10 @@ fn export_sheet(p: &Project, status: &Arc<Mutex<ExportStatus>>) -> Result<(Strin
                 img.put_pixel(xx, yy, Rgba([255, 255, 255, 255]));
             }
         }
-        render(&mut img, &panel.sketch, &panel.camera, x, y, cw, ch);
+        if let Some(s) = &panel.still {
+            s.lay(&mut img, [x, y, cw, ch]);
+        }
+        render_set(&mut img, &panel.sketch, &panel.camera, &p.decor_at(i, None), x, y, cw, ch);
         set_progress(status, (i + 1) as f32 / p.panels.len() as f32);
     }
     img.save(&path).map_err(|e| e.to_string())?;

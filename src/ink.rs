@@ -530,7 +530,7 @@ pub fn render_view(o:&Object3D,cam:&Camera,wire:bool)->Vec<Stroke>{
     if let Some(solid)=crate::solid::build(o){return solid.render(o,cam,wire)}
     let (contours,joined)=joined_contours(&o.ink);
     // Keep an untouched front view vector-exact, even for very fine pen marks.
-    if !wire && o.rot==[0.;3] && o.joints.iter().all(|j|*j==[0.;3]) {
+    if !wire && cam.straight() && o.rot==[0.;3] && o.joints.iter().all(|j|*j==[0.;3]) {
         let g=o.global(cam);
         return contours.iter().map(|line|Stroke{
             pts:line.iter().filter_map(|p|cam.project(g.apply([p[0],p[1],0.]))).collect(),
@@ -539,7 +539,7 @@ pub fn render_view(o:&Object3D,cam:&Camera,wire:bool)->Vec<Stroke>{
     }
     // For poses parallel to the paper keep the exact strokes, including
     // clipping overlaps before subdividing long segments across joints.
-    if !wire && o.anatomy.active() && o.rot[0]==0. && o.rot[1]==0. &&
+    if !wire && cam.straight() && o.anatomy.active() && o.rot[0]==0. && o.rot[1]==0. &&
         o.joints.iter().all(|j|j[0]==0. && j[1]==0.) {
         let rig=Rig::new(o,cam);
         return contours.iter().map(|line|{
@@ -562,7 +562,7 @@ pub fn render_view(o:&Object3D,cam:&Camera,wire:bool)->Vec<Stroke>{
     grid.apply_profile(o);
     let rig=Rig::new(o,cam);
     let n=grid.n;
-    let project=|p:V3|{let [x,y]=cam.project(p).unwrap_or(o.pos);[x,y,p[2]]};
+    let project=|p:V3|{let [x,y]=cam.near(p);[x,y,p[2]]};
     let mut surface=vec![[[0.;3];2];n*n];
     let mut lo=[f32::MAX;2];let mut hi=[f32::MIN;2];
     for i in 0..n*n{
@@ -779,7 +779,7 @@ pub fn relief_pose(o:&Object3D,cam:&Camera,vertices:&[V3])->Vec<V3>{
     let rig=Rig::new(o,cam);
     vertices.iter().map(|v|{
         let p=rig.skin(v[0],v[1]).apply(*v);
-        let [x,y]=cam.project(p).unwrap_or(o.pos);
+        let [x,y]=cam.near(p);
         [x,y,p[2]]
     }).collect()
 }
@@ -790,7 +790,7 @@ pub fn paper_pose(o:&Object3D,cam:&Camera,vertices:&[V3])->Vec<V3>{
     let rig=(!still).then(||Rig::new(o,cam));
     vertices.iter().map(|v|{
         let a=rig.as_ref().map_or(g,|r|r.skin(v[0],v[1]));
-        let [x,y]=cam.project(a.apply([v[0],v[1],0.])).unwrap_or(o.pos);
+        let [x,y]=cam.near(a.apply([v[0],v[1],0.]));
         [x,y,a.apply(*v)[2]]
     }).collect()
 }

@@ -1,7 +1,7 @@
 // Checks of the movement tools: poses, images between them, changes for every image.
 use super::*;
 
-fn painted_rex()->Object3D{
+pub(super) fn painted_rex()->Object3D{
     let mut pad=SketchPad::blank();
     pad.open(&Object3D::new(obj3d::find("trex").unwrap(),[480.,270.],[40,43,56,255]),None);
     pad.try_brushes();
@@ -11,12 +11,12 @@ fn painted_rex()->Object3D{
     o.pos=[250.,300.];o.size*=0.6;o.rot=[0.;3];
     o
 }
-fn app(sketches:Vec<Vec<Object3D>>)->App{
+pub(super) fn app(sketches:Vec<Vec<Object3D>>)->App{
     let mut p=Project::empty();
     p.panels=sketches.into_iter().enumerate().map(|(i,objects)|{let mut q=Panel::new(i+1);q.sketch.objects=objects;q}).collect();
     App::with(p,String::new(),None,false)
 }
-fn close(a:f32,b:f32,e:f32)->bool{(a-b).abs()<e}
+pub(super) fn close(a:f32,b:f32,e:f32)->bool{(a-b).abs()<e}
 
 /// Two poses made with a real pointer, then the images between them.
 #[test]
@@ -229,7 +229,7 @@ fn first_case_looks_like_the_next_ones(){
     // A model of one's own can be looked at too: CROQUADE_MODELE=file.gltf
     let mut list=vec![("automate".to_string(),{
         let mut pad=SketchPad::blank();
-        pad.start([crate::anatomy::lantern(),vec![]],1);
+        pad.start([crate::anatomy::lantern(),vec![]],1,false);
         pad.try_brushes();pad.generate();
         pad.preview.unwrap()
     })];
@@ -329,16 +329,16 @@ fn one_case_is_one_image(){
 }
 
 /// The whole window, used with a real pointer: buttons are found by what is written on them.
-struct Screen{ctx:egui::Context,time:f64,texts:Vec<(String,Rect)>}
+pub(super) struct Screen{pub(super) size:Vec2,pub(super) ctx:egui::Context,time:f64,pub(super) texts:Vec<(String,Rect)>,pub(super) shapes:Vec<(Rect,egui::Shape)>}
 impl Screen{
-    fn new(app:&mut App)->Self{
-        let mut s=Self{ctx:egui::Context::default(),time:0.,texts:vec![]};
+    pub(super) fn new(app:&mut App)->Self{
+        let mut s=Self{size:Vec2::new(1500.,3600.),ctx:egui::Context::default(),time:0.,texts:vec![],shapes:vec![]};
         for _ in 0..3{s.play(app,vec![]);}
         s
     }
-    fn play(&mut self,app:&mut App,events:Vec<egui::Event>){
+    pub(super) fn play(&mut self,app:&mut App,events:Vec<egui::Event>){
         self.time+=0.05;
-        let input=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,Vec2::new(1500.,3600.))),time:Some(self.time),events,..Default::default()};
+        let input=egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,self.size)),time:Some(self.time),events,..Default::default()};
         let mut frame=eframe::Frame::_new_kittest();
         let mut out=self.ctx.run_ui(input,|ui|eframe::App::ui(app,ui,&mut frame));
         out.textures_delta.clear();
@@ -351,8 +351,9 @@ impl Screen{
         }
         self.texts.clear();
         for s in &out.shapes{read(&s.shape,&mut self.texts);}
+        self.shapes=out.shapes.into_iter().map(|s|(s.clip_rect,s.shape)).collect();
     }
-    fn drag(&mut self,app:&mut App,a:Pos2,d:Vec2){
+    pub(super) fn drag(&mut self,app:&mut App,a:Pos2,d:Vec2){
         let press=|pos:Pos2,pressed:bool|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
         self.play(app,vec![egui::Event::PointerMoved(a)]);
         self.play(app,vec![press(a,true)]);
@@ -361,12 +362,12 @@ impl Screen{
         for _ in 0..2{self.play(app,vec![]);}
     }
     /// Clicks the last button with these words: the panel of the case comes after the model's.
-    fn click(&mut self,app:&mut App,label:&str){
+    pub(super) fn click(&mut self,app:&mut App,label:&str){
         let at=self.texts.iter().rev().find(|t|t.0==label).unwrap_or_else(||panic!("no « {label} »")).1.center();
         self.drag(app,at,Vec2::ZERO);
     }
     /// The body of the first model, where it is drawn on the sheet.
-    fn body(&self,app:&App)->Pos2{
+    pub(super) fn body(&self,app:&App)->Pos2{
         let b=app.target().unwrap().objects[0].bounds(&app.panel().camera).unwrap();
         let r=app.content_rect(app.last_view);
         r.min+Vec2::new(b[0]+(b[2]-b[0])*0.3,b[1]+8.)*(r.width()/CANVAS_W)

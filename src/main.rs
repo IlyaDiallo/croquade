@@ -1,9 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
+mod legs_tests;
 mod sketch;
 mod ink;
 mod solid;
 mod paint;
 mod motion;
+mod mouth;
 mod transfer;
 mod anatomy;
 
@@ -12,6 +17,10 @@ mod export;
 mod library;
 mod model;
 mod obj3d;
+mod haze;
+mod stage;
+mod still;
+mod texture;
 mod video;
 
 use eframe::egui;
@@ -61,11 +70,19 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = app::App::new(cc, screenshot, start_animation);
-            // --atelier [model [view]]: opens the 2D → 3D workshop directly
+            // --atelier [model [view]]: opens the object workshop directly
             if let Some(i) = args.iter().position(|a| a == "--atelier") {
                 let id = args.get(i + 1).filter(|a| !a.starts_with("--")).map(|s| s.as_str());
-                let tab = args.get(i + 2).and_then(|a| a.parse().ok()).unwrap_or(0usize).min(2);
+                let tab = args.get(i + 2).and_then(|a| a.parse().ok()).unwrap_or(0usize).min(5);
                 app.open_workshop(id, tab, args.iter().any(|a| a == "--articulations"), args.iter().any(|a| a == "--peinture"));
+            }
+            // --reference <picture>: lies under the drawing of the workshop
+            if let Some(f) = args.iter().position(|a| a == "--reference").and_then(|i| args.get(i + 1)) {
+                app.show_reference(&cc.egui_ctx, f.into());
+            }
+            // --essai [question]: pretend objects, never written anywhere
+            if let Some(i) = args.iter().position(|a| a == "--essai") {
+                app.pretend_objects(args.get(i + 1).is_some_and(|a| a == "question"));
             }
             if args.iter().any(|a| a == "--objets") {
                 app.show_objects();
@@ -73,6 +90,14 @@ fn main() -> eframe::Result {
             // --images [toutes]: a scene made image by image
             if let Some(i) = args.iter().position(|a| a == "--images") {
                 app.show_images(args.get(i + 1).is_some_and(|a| a == "toutes"));
+            }
+            // --scene [coupe|cote|dessus|modele|peindre]: a set with backdrops
+            if let Some(i) = args.iter().position(|a| a == "--scene") {
+                app.show_scene(args.get(i + 1).map_or("", |a| a.as_str()));
+            }
+            // --cases [planche|fixe]: a storyboard with flat screens
+            if let Some(i) = args.iter().position(|a| a == "--cases") {
+                app.show_cases(args.get(i + 1).map_or("", |a| a.as_str()));
             }
             // --mouvement: a model walking from one case to the next
             if args.iter().any(|a| a == "--mouvement") {

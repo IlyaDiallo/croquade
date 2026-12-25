@@ -19,8 +19,15 @@ use std::path::{Path, PathBuf};
 pub const MY_CATEGORY: &str = "Mes objets";
 
 pub fn dir() -> PathBuf {
+    // The checks never touch the person's own models.
+    if cfg!(test) {
+        return Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-home/Bibliothèque");
+    }
     crate::model::projects_dir().join("Bibliothèque")
 }
+/// The checks that write models do it one at a time.
+#[cfg(test)]
+pub static SHELF: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ---------------------------------------------------------------- writing
 
@@ -72,7 +79,7 @@ fn proper(m: M3) -> M3 {
     }
 }
 
-fn b64(data: &[u8]) -> String {
+pub fn b64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
@@ -521,6 +528,9 @@ Dans le fichier :\n\
 Pour créer un objet, copiez un fichier, changez « id » et « nom » dans\n\
 scenes > extras > croquade (ou supprimez-les : le nom du fichier sert alors),\n\
 puis cliquez « Recharger » dans la bibliothèque de Croquade.\n\
+Les objets que vous supprimez dans l'appli sont rangés dans le dossier\n\
+« Supprimés » : les films qui les utilisent les y retrouvent. Pour en récupérer un,\n\
+remettez son fichier ici.\n\
 Les fichiers des modèles livrés avec l'appli sont remis à jour tant que vous ne\n\
 les avez pas modifiés.\n";
 
@@ -555,25 +565,94 @@ pub fn init() -> Result<(usize, Vec<String>), String> {
 
 /// Reads every .gltf of the folder; returns how many were read and the problems.
 pub fn reload() -> (usize, Vec<String>) {
-    let mut list = Vec::new();
+    // Removed ones first: a new object of the same name takes over.
+    let mut list: Vec<Template> = gltf_files(&removed_dir()).iter().filter_map(|p| read_file(p).ok()).collect();
+    for t in &mut list {
+        t.category = obj3d::REMOVED;
+    }
+    let away = list.len();
     let mut errors = Vec::new();
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir())
+    for p in gltf_files(&dir()) {
+        match read_file(&p) {
+            Ok(t) => list.push(t),
+            Err(e) => errors.push(format!("{} : {e}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
+        }
+    }
+    let n = list.len() - away;
+    obj3d::set_loaded(list);
+    (n, errors)
+}
+
+fn gltf_files(d: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(d)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gltf")))
         .collect();
-    files.sort();
-    for p in files {
-        match read_file(&p) {
-            Ok(t) => list.push(t),
-            Err(e) => errors.push(format!("{} : {e}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
+    v.sort();
+    v
+}
+
+/// Where removed objects go: nothing the person made is lost, and films still find them.
+pub fn removed_dir() -> PathBuf {
+    dir().join("Supprimés")
+}
+/// An object taken off the shelf: its files, where they were and where they are.
+pub struct Removed {
+    pub name: String,
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+fn move_all(list: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
+    for (i, (from, to)) in list.iter().enumerate() {
+        let done = to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::rename(from, to));
+        if let Err(e) = done {
+            // All of them or none.
+            for (from, to) in &list[..i] {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(e);
         }
     }
-    let n = list.len();
-    obj3d::set_loaded(list);
-    (n, errors)
+    Ok(())
+}
+/// Takes one of the person's objects off the shelf, with its reference pictures.
+pub fn remove(t: &Template) -> Result<Removed, String> {
+    if obj3d::builtin_templates().iter().any(|b| b.id == t.id) {
+        return Err("Ce modèle est livré avec l’appli.".into());
+    }
+    let same = |p: &PathBuf| read_file(p).is_ok_and(|r| r.id == t.id);
+    let file = Some(dir().join(format!("{}.gltf", t.id)))
+        .filter(|p| p.exists() && same(p))
+        .or_else(|| gltf_files(&dir()).into_iter().find(same))
+        .ok_or_else(|| format!("Le fichier de « {} » est introuvable.", t.name))?;
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let away = removed_dir();
+    let free = (1..)
+        .map(|k| if k == 1 { stem.clone() } else { format!("{stem} ({k})") })
+        .find(|s| !away.join(format!("{s}.gltf")).exists())
+        .unwrap();
+    let mut moved = vec![(file, away.join(format!("{free}.gltf")))];
+    for end in [".json", "-0.png", "-1.png"] {
+        let from = dir().join("References").join(format!("{}{end}", t.id));
+        if from.exists() {
+            moved.push((from, away.join("References").join(format!("{free}{end}"))));
+        }
+    }
+    move_all(&moved).map_err(|e| format!("« {} » n’a pas pu être supprimé : {e}", t.name))?;
+    reload();
+    Ok(Removed { name: t.name.to_string(), moved })
+}
+/// Puts it back.
+pub fn restore(r: &Removed) -> Result<(), String> {
+    if r.moved.iter().any(|m| m.0.exists()) {
+        return Err(format!("Un autre objet s’appelle maintenant « {} » : renommez-le ou supprimez-le d’abord.", r.name));
+    }
+    let back: Vec<_> = r.moved.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
+    move_all(&back).map_err(|e| format!("« {} » n’a pas pu être rétabli : {e}", r.name))?;
+    reload();
+    Ok(())
 }
 
 fn read_file(p: &Path) -> Result<Template, String> {
@@ -728,9 +807,8 @@ mod tests {
 
     #[test]
     fn library_folder_is_filled_and_edits_are_kept() {
+        let _shelf = SHELF.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-home");
-        let _ = std::fs::create_dir_all(&home);
-        std::env::set_var("HOME", &home);
         let d = dir();
         assert!(d.starts_with(&home));
         let (n, errors) = init().unwrap();
@@ -829,6 +907,7 @@ fn reference_document(o:&Object3D,id:&str,name:&str)->Result<Value,String>{
     model.color=[39,44,55,255];
     model.width=2.5;
     model.brush=0;
+    if model.link.is_none(){crate::mouth::say(&mut model,0);}else{model.say=0;}
     model.model_name=name.into();
     let (vertices,indices)=crate::ink::reference_mesh(&model);
     if indices.is_empty(){return Err("Fermez le contour avant d’enregistrer le modèle.".into())}
@@ -858,10 +937,19 @@ fn reference_document(o:&Object3D,id:&str,name:&str)->Result<Value,String>{
     }))
 }
 
-fn reference_id(name:&str)->String{format!("modele-{}",crate::model::safe_file_name(name.trim()))}
+pub fn reference_id(name:&str)->String{format!("modele-{}",crate::model::safe_file_name(name.trim()))}
 /// A model was already saved under this name.
 pub fn reference_exists(name:&str)->bool{
     !name.trim().is_empty()&&dir().join(format!("{}.gltf",reference_id(name))).exists()
+}
+/// A name close to this one that no saved model bears.
+pub fn free_name(name:&str)->String{
+    if !reference_exists(name){return name.into()}
+    (2..).map(|k|format!("{name} {k}")).find(|n|!reference_exists(n)).unwrap()
+}
+/// The person's own models: everything but the samples that come with the app.
+pub fn own()->Vec<&'static Template>{
+    obj3d::templates().into_iter().filter(|t|!obj3d::builtin_templates().iter().any(|b|b.id==t.id)).collect()
 }
 /// Writes a model file. The version it replaces is kept beside it (.ancien).
 fn write_reference(folder:&Path,o:&Object3D,name:&str)->Result<bool,String>{
@@ -883,7 +971,7 @@ pub fn save_reference(o:&Object3D,name:&str)->Result<String,String>{
     let replaced=write_reference(&dir(),o,name)?;
     reload();
     if obj3d::find(&reference_id(name)).is_none(){return Err("Impossible de relire le modèle.".into())}
-    Ok(if replaced{format!("« {name} » mis à jour, couleurs comprises.")}else{format!("« {name} » ajouté à Mes modèles 3D, couleurs comprises.")})
+    Ok(if replaced{format!("« {name} » mis à jour, couleurs comprises.")}else{format!("« {name} » ajouté à vos objets, couleurs comprises.")})
 }
 
 /// Repainting a saved model and saving it again under its name keeps the new colours.
@@ -898,7 +986,7 @@ fn saved_model_is_updated_with_its_colours(){
     let view=crate::paint::view(&o,&obj3d::Camera::default()).unwrap();
     let hit=view.hit([480.,300.]).unwrap();
     let piece=view.mesh.piece(hit.part);
-    o.paint.fill(piece,None,Some([200,30,40,255]));
+    o.paint.fill(piece,None,Some([200,30,40,255]),None);
     o.paint.strokes.push(crate::paint::PaintStroke{brush:3,color:[60,110,200,255],size:0.4,free:false,from:0.,total:0.,
         pts:vec![crate::paint::Dab::new(hit.p,piece),crate::paint::Dab::new(obj3d::add(hit.p,[0.2,0.,0.]),piece)]});
     assert_eq!(write_reference(&folder,&o,"Ma chouette"),Ok(true));
@@ -966,4 +1054,16 @@ fn transferred_model_is_saved_and_read_back(){
     let cam=obj3d::Camera::default();
     assert_eq!(copy.joint_handles(&cam).len(),t.bones.len()-1);
     assert!(!crate::ink::render(&copy,&cam).is_empty());
+}
+
+/// A model is saved with its mouth, shut.
+#[test]
+fn saved_model_keeps_its_mouth(){
+    let mut o=crate::sketch::fit(&crate::sketch::owl()[0]).unwrap();
+    o.mouth=Some(crate::mouth::Mouth::new(false).to_model([150.,160.,30.]));
+    crate::mouth::say(&mut o,3);
+    let doc=reference_document(&o,"modele-bouche","Bavarde").unwrap();
+    let t=from_gltf(&serde_json::from_str(&doc.to_string()).unwrap(),"fallback").unwrap();
+    let copy=Object3D::new(Box::leak(Box::new(t)),[480.,270.],[40,43,56,255]);
+    assert!(copy.mouth==o.mouth&&copy.say==0&&copy.face.mouth_open==0.);
 }

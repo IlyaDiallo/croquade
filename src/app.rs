@@ -7,6 +7,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Key, Layout, Modifiers, Painter, Pos2, Rect,
     Response, RichText, ScrollArea, Sense, StrokeKind, Ui, Vec2,
 };
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -56,6 +57,8 @@ enum Tool {
     Pen,
     Eraser,
     Object,
+    /// Moves the camera, and sets up the backdrops.
+    Scene,
 }
 
 /// What a drag on the sheet does with the selected object.
@@ -63,6 +66,8 @@ enum Tool {
 enum ObjDrag {
     Move,
     Rotate,
+    /// Straight up from the ground, whatever the camera.
+    Lift,
     Scale { center: Pos2 },
     StretchX { center: Pos2 },
     StretchY { center: Pos2 },
@@ -147,6 +152,7 @@ pub struct App {
     frame_no: u64,
     shot_data: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     shot_saved_at: Option<u64>,
+    removal: removal::Removal,
     // canvas zoom (pinch, Ctrl+wheel, buttons)
     view_zoom: f32,
     view_pan: Vec2,
@@ -155,6 +161,21 @@ pub struct App {
     sel_obj: Option<(Mode, usize, usize, usize)>,
     /// Which model that is, from one case to the next.
     sel_uid: u64,
+    /// Height the pointer gives to the model being moved, before the ground attracts it.
+    drag_y: f32,
+    /// It stood on the ground when it was taken.
+    drag_down: bool,
+    /// Turning a model also tips it over; otherwise it only turns around the vertical.
+    free_turn: bool,
+    /// Backdrops stay on the lines of the grid.
+    on_grid: bool,
+    /// When the wheel last zoomed the camera: a long turn is a single step to undo.
+    wheel_at: f64,
+    /// The backdrop being painted, and the camera brought in front of it.
+    on_plane: Option<u64>,
+    work_cam: Option<obj3d::Camera>,
+    /// Moving the camera on the sheet: turning (or sliding), from this point.
+    orbit: Option<(bool, Pos2)>,
     obj_drag: Option<ObjDrag>,
     obj_last: Pos2,
     /// The joint whose turn ring is shown.
@@ -172,6 +193,9 @@ pub struct App {
     obj_ui_session: bool,
     keep_objects: bool,
     cam_ui_session: bool,
+    /// The case held by the pointer, to be moved.
+    case_drag: Option<usize>,
+    coming: Option<cases::Coming>,
     pad: Option<SketchPad>,
     last_view: Rect,
 }
@@ -213,6 +237,7 @@ impl App {
     /// The app on a given project, before anything is shown.
     fn with(mut project: Project, status: String, screenshot: Option<PathBuf>, start_animation: bool) -> Self {
         crate::motion::identify(&mut project);
+        crate::stage::upgrade(&mut project);
         let (rhythm, arc) = (project.rhythm.min(3), project.arc);
         let mut app = Self {
             project,
@@ -252,6 +277,7 @@ impl App {
             frame_no: 0,
             shot_data: Arc::new(Mutex::new(None)),
             shot_saved_at: None,
+            removal: Default::default(),
             view_zoom: 1.0,
             view_pan: Vec2::ZERO,
             gesturing: false,
@@ -261,6 +287,14 @@ impl App {
                 None
             },
             sel_uid: 0,
+            drag_y: 0.0,
+            drag_down: false,
+            free_turn: false,
+            on_grid: true,
+            wheel_at: f64::MIN,
+            on_plane: None,
+            work_cam: None,
+            orbit: None,
             obj_drag: None,
             obj_last: Pos2::ZERO,
             active_joint: None,
@@ -276,6 +310,8 @@ impl App {
             obj_ui_session: false,
             keep_objects: true,
             cam_ui_session: false,
+            case_drag: None,
+            coming: None,
             pad:None,
             last_view: Rect::NOTHING,
         };
@@ -368,7 +404,9 @@ impl App {
         }
     }
 
-    fn load(&mut self, p: Project) {
+    fn load(&mut self, mut p: Project) {
+        crate::stage::upgrade(&mut p);
+        self.stop_plane();
         self.motion.rhythm = p.rhythm.min(3);
         self.motion.arc = p.arc;
         self.project = p;
@@ -457,27 +495,12 @@ impl App {
 
     // ------------------------------------------------------------ panel & frame edits
 
-    fn add_panel(&mut self) {
-        self.push_undo();
-        let n = self.project.panels.len() + 1;
-        let at = (self.sel_panel + 1).min(self.project.panels.len());
-        let mut new = Panel::new(n);
-        let from = self.panel();
-        if self.keep_objects && !from.sketch.objects.is_empty() {
-            new.sketch.objects = from.sketch.objects.clone();
-            new.camera = from.camera;
-            new.duration = from.duration;
-        }
-        self.project.panels.insert(at, new);
-        self.select_panel(at);
-        self.ready_models();
-    }
-
     fn duplicate_panel(&mut self) {
         self.push_undo();
         let mut p = self.panel().clone();
         p.title = format!("{} (copie)", p.title);
         self.project.panels.insert(self.sel_panel + 1, p);
+        self.renumber();
         self.select_panel(self.sel_panel + 1);
     }
 
@@ -488,6 +511,7 @@ impl App {
             self.project.panels[0] = Panel::new(1);
         } else {
             self.project.panels.remove(self.sel_panel);
+            self.renumber();
         }
         self.clamp_selection();
     }
@@ -506,7 +530,8 @@ impl App {
         self.playing = None;
         // Someone drawing by hand, on the sheet or on a model, keeps the pencil.
         let by_hand = self.paint_obj
-            || (self.tool != Tool::Object
+            || self.on_plane.is_some()
+            || (matches!(self.tool, Tool::Pen | Tool::Eraser)
                 && self.panel().frames.get(self.sel_frame).is_some_and(|f| !f.drawing.strokes.is_empty()));
         self.push_undo();
         let keep = self.keep_objects;
@@ -616,6 +641,9 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::O)) {
             self.tool = Tool::Object;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::V)) {
+            self.tool = Tool::Scene;
         }
         if self.tool == Tool::Object
             && ctx.input_mut(|i| {
@@ -770,15 +798,18 @@ impl App {
                 self.tool = Tool::Eraser;
             }
         });
-        let ob = egui::Button::selectable(self.tool == Tool::Object, RichText::new("🧩 Objets").size(14.0))
-            .min_size(Vec2::new(164.0, 34.0));
-        if ui
-            .add(ob)
-            .on_hover_text("Bibliothèque d'objets à poser, tourner et articuler (O)")
-            .clicked()
-        {
-            self.tool = Tool::Object;
-        }
+        ui.horizontal(|ui| {
+            let ob = egui::Button::selectable(self.tool == Tool::Object, RichText::new("🧩 Objets").size(14.0))
+                .min_size(Vec2::new(78.0, 34.0));
+            if ui.add(ob).on_hover_text("Bibliothèque d'objets à poser, tourner et articuler (O)").clicked() {
+                self.tool = Tool::Object;
+            }
+            let sc = egui::Button::selectable(self.tool == Tool::Scene, RichText::new("📷 Scène").size(14.0))
+                .min_size(Vec2::new(78.0, 34.0));
+            if ui.add(sc).on_hover_text("Déplacer la caméra, ajouter des plans de fond (V)").clicked() {
+                self.tool = Tool::Scene;
+            }
+        });
         ui.add_space(8.0);
         if self.paint_obj && self.tool != Tool::Object {
             let name = self
@@ -800,8 +831,37 @@ impl App {
             });
             ui.add_space(8.0);
         }
+        if let Some(name) = self.plane_index().map(|i| self.plane_name(i)) {
+            egui::Frame::new().fill(ACCENT_SOFT).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                ui.label(RichText::new(format!("🖌 Peinture sur : {name}")).strong());
+                ui.label(
+                    RichText::new("Les traits restent collés au plan, derrière les modèles.")
+                        .small()
+                        .color(TEXT_SOFT),
+                );
+                let mut facing = self.work_cam.is_some();
+                if ui.checkbox(&mut facing, "Voir le plan de face").changed() {
+                    self.face_plane(facing);
+                }
+                if ui.button("✔ Terminer").clicked() {
+                    self.stop_plane();
+                    self.tool = Tool::Scene;
+                }
+            });
+            ui.add_space(8.0);
+        }
         if self.tool == Tool::Object {
             self.library(ui);
+        } else if self.tool == Tool::Scene {
+            ui.label(RichText::new("Déplacer la caméra").strong());
+            for t in [
+                "Glissez sur l'image : la caméra tourne autour de la scène et prend de la hauteur.",
+                "Molette : la caméra zoome.",
+                "Maj + glisser : la scène se décale.",
+                "Avec les autres outils, le bouton droit de la souris fait la même chose.",
+            ] {
+                ui.label(RichText::new(t).small().color(TEXT_SOFT));
+            }
         } else {
         let size = if self.tool == Tool::Pen {
             &mut self.pen_size
@@ -919,8 +979,8 @@ impl App {
                 .add(egui::TextEdit::singleline(&mut p.title).desired_width(f32::INFINITY))
                 .changed();
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Plan");
+            if p.still.is_none() { ui.horizontal(|ui| {
+                ui.label("Plan").on_hover_text("Une note de cadrage pour vous repérer, reprise sous la case et dans la vue planche. Elle ne change pas l’image.");
                 egui::ComboBox::from_id_salt("shot")
                     .width(170.0)
                     .selected_text(SHOTS[p.shot.min(SHOTS.len() - 1)])
@@ -929,7 +989,7 @@ impl App {
                             changed |= ui.selectable_value(&mut p.shot, k, *s).changed();
                         }
                     });
-            });
+            }); }
             ui.horizontal(|ui| {
                 ui.label("Durée");
                 changed |= ui
@@ -983,13 +1043,16 @@ impl App {
                 p.duration = d;
             }
         }
-        self.camera_ui(ui);
+        self.still_ui(ui);
+        if self.tool != Tool::Scene {
+            self.camera_ui(ui);
+        }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(i > 0, egui::Button::new("◀ Avancer")).clicked() {
+            if ui.add_enabled(i > 0, egui::Button::new("◀ Avancer")).on_hover_text("La case passe avant la précédente").clicked() {
                 self.move_panel(-1);
             }
-            if ui.add_enabled(i + 1 < n, egui::Button::new("Reculer ▶")).clicked() {
+            if ui.add_enabled(i + 1 < n, egui::Button::new("Reculer ▶")).on_hover_text("La case passe après la suivante").clicked() {
                 self.move_panel(1);
             }
             if ui.button("⧉ Dupliquer").clicked() {
@@ -999,10 +1062,8 @@ impl App {
                 self.delete_panel();
             }
         });
-        if ui.button("✚ Nouvelle case après celle-ci").clicked() {
-            self.add_panel();
-        }
-        if self.tool != Tool::Object && self.project.panels.iter().any(|p| !p.sketch.objects.is_empty()) {
+        self.insert_ui(ui);
+        if !matches!(self.tool, Tool::Object | Tool::Scene) && self.project.panels.iter().any(|p| !p.sketch.objects.is_empty()) {
             ui.add_space(6.0);
             self.motion_ui(ui);
         }
@@ -1023,7 +1084,7 @@ impl App {
         ui.horizontal(|ui| {
             let playing = matches!(&self.playing, Some(p) if p.kind == PlayKind::Animatic);
             let label = if playing { "⏹ Arrêter" } else { "▶ Voir l'animatique" };
-            if ui.button(label).on_hover_text("Fait défiler les croquis selon leur durée (Espace)").clicked() {
+            if ui.button(label).on_hover_text("Fait défiler les cases selon leur durée : leurs images si elles sont animées, sinon leur croquis (Espace)").clicked() {
                 if playing {
                     self.playing = None;
                 } else {
@@ -1083,7 +1144,7 @@ impl App {
                     ui.label(
                         RichText::new(format!(
                             "Storyboard · {} · {}",
-                            SHOTS[p.shot.min(SHOTS.len() - 1)],
+                            cases::kind_name(p),
                             fmt_secs(p.duration)
                         ))
                         .small()
@@ -1151,7 +1212,7 @@ impl App {
                 self.move_frame(1);
             }
         });
-        if self.tool != Tool::Object {
+        if !matches!(self.tool, Tool::Object | Tool::Scene) {
             ui.add_space(4.0);
             self.motion_ui(ui);
             ui.add_space(4.0);
@@ -1183,7 +1244,9 @@ impl App {
 
         ui.add_space(8.0);
         ui.separator();
-        self.camera_ui(ui);
+        if self.tool != Tool::Scene {
+            self.camera_ui(ui);
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new("Calque guide et pelure d'oignon").strong());
@@ -1240,50 +1303,6 @@ impl App {
 
     // ------------------------------------------------------------ bottom strips
 
-    fn storyboard_strip(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Les cases du storyboard").strong());
-            ui.label(RichText::new("— cliquez pour choisir une case").color(TEXT_SOFT).small());
-        });
-        ScrollArea::horizontal().id_salt("sb_strip").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let mut clicked = None;
-                for (i, p) in self.project.panels.iter().enumerate() {
-                    ui.vertical(|ui| {
-                        ui.set_width(170.0);
-                        let r = thumb(ui, Vec2::new(170.0, 96.0), i == self.sel_panel, |pa, rect| {
-                            paint_drawing(pa, rect, &p.sketch, &p.camera, None, 1.0);
-                            number_badge(pa, rect, &format!("{}", i + 1));
-                        });
-                        if r.clicked() {
-                            clicked = Some(i);
-                        }
-                        ui.add(egui::Label::new(RichText::new(&p.title).strong()).truncate());
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {}",
-                                fmt_secs(p.duration),
-                                SHOTS[p.shot.min(SHOTS.len() - 1)]
-                            ))
-                            .small()
-                            .color(TEXT_SOFT),
-                        );
-                    });
-                    ui.add_space(4.0);
-                }
-                if let Some(i) = clicked {
-                    self.playing = None;
-                    self.select_panel(i);
-                }
-                if add_card(ui, Vec2::new(120.0, 96.0), "✚\nNouvelle case").clicked() {
-                    self.sel_panel = self.project.panels.len() - 1;
-                    self.add_panel();
-                }
-            });
-        });
-    }
-
     fn animation_strip(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         // scenes row
@@ -1322,11 +1341,13 @@ impl App {
                 let mut clicked = None;
                 let cam = self.project.panels[pi].camera;
                 let frames = &self.project.panels[pi].frames;
+                let project = &self.project;
                 for (fi, f) in frames.iter().enumerate() {
                     ui.vertical(|ui| {
                         ui.set_width(128.0);
                         let r = thumb(ui, Vec2::new(128.0, 72.0), fi == self.sel_frame, |pa, rect| {
-                            paint_drawing(pa, rect, &f.drawing, &cam, None, 1.0);
+                            cases::paint_still(pa, rect, project.panels[pi].still.as_ref());
+                            paint_set(pa, rect, &f.drawing, &cam, &project.decor_of(pi, fi));
                             number_badge(pa, rect, &format!("{}", fi + 1));
                         });
                         if fi == self.sel_frame && self.strip_at != (pi, fi) {
@@ -1361,60 +1382,6 @@ impl App {
 
     // ------------------------------------------------------------ center
 
-    fn sheet_view(&mut self, ui: &mut Ui) {
-        ScrollArea::vertical().id_salt("sheet").show(ui, |ui| {
-            ui.add_space(8.0);
-            let mut clicked = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(16.0, 16.0);
-                for (i, p) in self.project.panels.iter().enumerate() {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(300.0, 330.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            egui::Frame::new()
-                                .fill(Color32::WHITE)
-                                .corner_radius(6.0)
-                                .inner_margin(10.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(280.0);
-                                    ui.set_min_height(300.0);
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                    let r = thumb(ui, Vec2::new(280.0, 157.5), i == self.sel_panel, |pa, rect| {
-                                        paint_drawing(pa, rect, &p.sketch, &p.camera, None, 1.0);
-                                        number_badge(pa, rect, &format!("{}", i + 1));
-                                    });
-                                    if r.on_hover_text("Cliquez pour dessiner cette case").clicked() {
-                                        clicked = Some(i);
-                                    }
-                                    ui.label(RichText::new(format!("{}. {}", i + 1, p.title)).strong());
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {}",
-                                            SHOTS[p.shot.min(SHOTS.len() - 1)],
-                                            fmt_secs(p.duration)
-                                        ))
-                                        .small()
-                                        .color(TEXT_SOFT),
-                                    );
-                                    if !p.action.is_empty() {
-                                        ui.label(&p.action);
-                                    }
-                                    if !p.dialogue.is_empty() {
-                                        ui.label(RichText::new(&p.dialogue).italics().color(TEXT_SOFT));
-                                    }
-                                });
-                        },
-                    );
-                }
-            });
-            if let Some(i) = clicked {
-                self.select_panel(i);
-                self.sb_view = SbView::Draw;
-            }
-        });
-    }
-
     /// The images of the scene laid out like the cases of the storyboard.
     fn images_view(&mut self, ui: &mut Ui) {
         ScrollArea::vertical().id_salt("images_sheet").show(ui, |ui| {
@@ -1426,7 +1393,8 @@ impl App {
                 let p = &self.project.panels[self.sel_panel];
                 for (i, f) in p.frames.iter().enumerate() {
                     let r = thumb(ui, size, i == self.sel_frame, |pa, rect| {
-                        paint_drawing(pa, rect, &f.drawing, &p.camera, None, 1.0);
+                        cases::paint_still(pa, rect, p.still.as_ref());
+                        paint_set(pa, rect, &f.drawing, &p.camera, &self.project.decor_of(self.sel_panel, i));
                         let held = if f.hold > 1 { format!(" · ×{}", f.hold) } else { String::new() };
                         number_badge(pa, rect, &format!("{}{held}", i + 1));
                     });
@@ -1462,7 +1430,7 @@ impl App {
                     ui.label(
                         RichText::new(format!(
                             "{} · {}",
-                            SHOTS[p.shot.min(SHOTS.len() - 1)],
+                            cases::kind_name(p),
                             fmt_secs(p.duration)
                         ))
                         .color(TEXT_SOFT),
@@ -1611,6 +1579,9 @@ impl App {
                     if z != 1.0 {
                         let anchor = resp.hover_pos().unwrap_or(view.center());
                         self.zoom_at(view, anchor, z);
+                    } else if self.tool == Tool::Scene && self.playing.is_none() {
+                        let (d, now) = ui.input(|i| (i.smooth_scroll_delta().y, i.time));
+                        self.zoom_camera(d, now);
                     } else if self.view_zoom > 1.0 {
                         let d = ui.input(|i| i.smooth_scroll_delta());
                         if d != Vec2::ZERO {
@@ -1638,8 +1609,10 @@ impl App {
 
         if let Some(pb) = &self.playing {
             let shot = pb.seq[pb.idx.min(pb.seq.len() - 1)];
+            cases::paint_still(&clip, rect, self.project.panels.get(shot.panel).and_then(|p| p.still.as_ref()));
             if let Some(d) = self.project.drawing_for(shot) {
-                paint_drawing(&clip, rect, &d, &self.project.camera_for(shot), None, 1.0);
+                paint_set(&clip, rect, &d, &self.project.camera_for(shot), &self.project.decor_for(shot));
+                paint_strokes(&clip, rect, self.project.veil_for(shot).iter(), None, 1.0);
             }
             let label = match shot.frame {
                 Some(f) => format!("Scène {} · image {}", shot.panel + 1, f + 1),
@@ -1659,66 +1632,90 @@ impl App {
             return;
         }
 
+        let cam = self.cam();
         let p = &self.project.panels[self.sel_panel];
+        let decor = if self.mode == Mode::Animation { self.project.decor_of(self.sel_panel, self.sel_frame) } else { self.project.decor_at(self.sel_panel, None) };
+        let painting_plane = self.plane_index().is_some();
+        cases::paint_still(&clip, rect, p.still.as_ref());
+        if matches!(self.tool, Tool::Object | Tool::Scene) && !cam.ground_line {
+            paint_strokes(&clip, rect, crate::stage::ground(&cam, Some([150, 175, 205, 255])).iter(), None, 0.8);
+        }
+        // The other images seen through the paper, then the present one.
+        let mut others: Vec<(Cow<Drawing>, obj3d::Camera, Color32, f32)> = Vec::new();
+        let mut here: Cow<Drawing> = Cow::Owned(Drawing::default());
+        let mut hint = None;
         match self.mode {
             Mode::Storyboard => {
                 if let Some(old) = self.sel_panel.checked_sub(1).map(|i| &self.project.panels[i]) {
-                    if self.show_prev_case && self.tool == Tool::Object && !old.sketch.objects.is_empty() {
+                    if self.show_prev_case && self.work_cam.is_none() && self.tool == Tool::Object && !old.sketch.objects.is_empty() {
                         let d = Drawing { strokes: Vec::new(), objects: old.sketch.objects.clone() };
-                        paint_drawing(&clip, rect, &d, &old.camera, Some(PREV_TINT), 0.35);
+                        others.push((Cow::Owned(d), old.camera, PREV_TINT, 0.35));
                     }
                 }
-                paint_drawing(&clip, rect, &p.sketch, &p.camera, None, 1.0);
+                here = Cow::Borrowed(&p.sketch);
             }
             Mode::Animation => {
                 if self.show_guide {
-                    let here: &[Object3D] = self.target().map_or(&[], |d| &d.objects);
-                    let twice = |o: &Object3D| o.uid != 0 && here.iter().any(|q| q.uid == o.uid);
-                    if p.sketch.objects.iter().any(twice) {
+                    let now: &[Object3D] = self.target().map_or(&[], |d| &d.objects);
+                    let twice = |o: &Object3D| o.uid != 0 && now.iter().any(|q| q.uid == o.uid);
+                    let d = if p.sketch.objects.iter().any(twice) {
                         let objects = p.sketch.objects.iter().filter(|o| !twice(o)).cloned().collect();
-                        let d = Drawing { strokes: p.sketch.strokes.clone(), objects };
-                        paint_drawing(&clip, rect, &d, &p.camera, Some(GUIDE_TINT), self.guide_opacity);
+                        Cow::Owned(Drawing { strokes: p.sketch.strokes.clone(), objects })
                     } else {
-                        paint_drawing(&clip, rect, &p.sketch, &p.camera, Some(GUIDE_TINT), self.guide_opacity);
-                    }
+                        Cow::Borrowed(&p.sketch)
+                    };
+                    others.push((d, cam, GUIDE_TINT, self.guide_opacity));
                 }
                 for k in (1..=self.onion_prev as usize).rev() {
-                    if self.sel_frame >= k {
-                        if let Some(f) = p.frames.get(self.sel_frame - k) {
-                            paint_drawing(&clip, rect, &f.drawing, &p.camera, Some(PREV_TINT), 0.4 / k as f32);
-                        }
+                    if let Some(f) = self.sel_frame.checked_sub(k).and_then(|i| p.frames.get(i)) {
+                        others.push((Cow::Borrowed(&f.drawing), cam, PREV_TINT, 0.4 / k as f32));
                     }
                 }
                 for k in (1..=self.onion_next as usize).rev() {
                     if let Some(f) = p.frames.get(self.sel_frame + k) {
-                        paint_drawing(&clip, rect, &f.drawing, &p.camera, Some(NEXT_TINT), 0.4 / k as f32);
+                        others.push((Cow::Borrowed(&f.drawing), cam, NEXT_TINT, 0.4 / k as f32));
                     }
                 }
                 if let Some(f) = p.frames.get(self.sel_frame) {
-                    paint_drawing(&clip, rect, &f.drawing, &p.camera, None, 1.0);
+                    here = Cow::Borrowed(&f.drawing);
+                } else if self.first_to_come() {
+                    here = Cow::Owned(Drawing { strokes: Vec::new(), objects: p.sketch.objects.clone() });
+                    hint = Some("Déplacez ou pliez un modèle : la première image se crée toute seule");
                 } else {
-                    let t = if self.first_to_come() {
-                        let d = Drawing { strokes: Vec::new(), objects: p.sketch.objects.clone() };
-                        paint_drawing(&clip, rect, &d, &p.camera, None, 1.0);
-                        "Déplacez ou pliez un modèle : la première image se crée toute seule"
-                    } else {
-                        "Dessinez ici pour créer la première image de cette scène"
-                    };
-                    painter.text(
-                        view.center_bottom() - Vec2::new(0.0, 24.0),
-                        Align2::CENTER_CENTER,
-                        t,
-                        egui::FontId::proportional(15.0),
-                        TEXT_SOFT,
-                    );
+                    hint = Some("Dessinez ici pour créer la première image de cette scène");
                 }
             }
         }
+        if painting_plane {
+            // While a backdrop is painted, the models step aside. In clear weather, to see
+            // what is being painted.
+            let only: Vec<_> = p.decor.iter().filter(|q| Some(q.id) == self.on_plane).map(|q| q.bare()).collect();
+            paint_set(&clip, rect, &Drawing::default(), &obj3d::Camera { fog: None, ..cam }, &only);
+            self.draw_planes(&clip, rect, scale);
+            for (d, cam, tint, alpha) in &others {
+                paint_drawing(&clip, rect, d, cam, Some(*tint), *alpha);
+            }
+            let d = Drawing { strokes: Vec::new(), objects: here.objects.clone() };
+            paint_drawing(&clip, rect, &d, &cam, Some(GUIDE_TINT), 0.3);
+        } else {
+            let ghosts: Vec<_> = others.iter().map(|(d, cam, ..)| crate::stage::Ghost { objects: lines_only(&d.objects), cam: *cam }).collect();
+            let set = crate::stage::scene(&here.objects, &ghosts, &cam, &decor);
+            for (k, l) in set.layers.iter().enumerate() {
+                if k == set.cut { self.draw_under(&clip, rect, scale, &others); }
+                let (tint, alpha) = l.ghost.map_or((None, 1.0), |g| (Some(others[g].2), others[g].3));
+                paint_strokes(&clip, rect, l.strokes.iter(), tint, alpha);
+            }
+            if set.cut == set.layers.len() { self.draw_under(&clip, rect, scale, &others); }
+            paint_strokes(&clip, rect, here.strokes.iter(), None, 1.0);
+        }
+        if let Some(t) = hint {
+            painter.text(view.center_bottom() - Vec2::new(0.0, 24.0), Align2::CENTER_CENTER, t, egui::FontId::proportional(15.0), TEXT_SOFT);
+        }
 
         // horizon line and central vanishing point of the panel's camera
-        let cam = self.panel().camera;
+        let level = cam.enlarge([0.0, cam.horizon - cam.dist() * cam.pitch.min(1.5).tan()])[1];
         if cam.show_horizon {
-            let y = rect.min.y + cam.horizon * scale;
+            let y = rect.min.y + level * scale;
             let col = Color32::from_rgba_unmultiplied(70, 130, 230, 150);
             clip.add(egui::Shape::dashed_line(
                 &[Pos2::new(view.min.x, y), Pos2::new(view.max.x, y)],
@@ -1745,6 +1742,9 @@ impl App {
             ]
         };
         let shift = ui.input(|i| i.modifiers.shift);
+        if self.orbit_canvas(ui, &resp, scale) {
+            return;
+        }
         if self.tool == Tool::Object || self.sel_obj_index().is_none() {
             self.paint_obj = false;
         }
@@ -1765,7 +1765,7 @@ impl App {
             let q = resp.interact_pointer_pos().map(to_canvas);
             self.paint_on_object(&resp, q, scale);
             // show which object is drawn on
-            let cam = self.panel().camera;
+            let cam = self.cam();
             if let Some(bb) = self.sel_obj_index().and_then(|i| self.target()?.objects.get(i)?.bounds(&cam)) {
                 let r = Rect::from_min_max(
                     Pos2::new(rect.min.x + bb[0] * scale, rect.min.y + bb[1] * scale),
@@ -1775,7 +1775,9 @@ impl App {
                 clip.rect_stroke(r, 4.0, egui::Stroke::new(1.0, GUIDE_TINT.gamma_multiply(0.8)), StrokeKind::Outside);
             }
         }
-        if resp.drag_started() && !self.gesturing && self.tool != Tool::Object && !painting_obj {
+        if self.plane_index().is_some() {
+            self.paint_on_plane(&resp, resp.interact_pointer_pos().map(to_canvas), shift);
+        } else if resp.drag_started() && !self.gesturing && matches!(self.tool, Tool::Pen | Tool::Eraser) && !painting_obj {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let q = to_canvas(pos);
                 self.push_undo();
@@ -1798,7 +1800,7 @@ impl App {
                         Tool::Eraser => {
                             self.stroke_changed |= d.erase_at(q, er * 0.5);
                         }
-                        Tool::Object => {}
+                        Tool::Object | Tool::Scene => {}
                     }
                 }
             }
@@ -1829,7 +1831,7 @@ impl App {
                         Tool::Eraser => {
                             changed = d.erase_at(q, er * 0.5);
                         }
-                        Tool::Object => {}
+                        Tool::Object | Tool::Scene => {}
                     }
                 }
                 self.stroke_changed |= changed;
@@ -1860,10 +1862,10 @@ impl App {
         }
 
         // brush cursor
-        if let Some(h) = resp.hover_pos().filter(|_| !self.gesturing && self.tool != Tool::Object) {
+        if let Some(h) = resp.hover_pos().filter(|_| !self.gesturing && matches!(self.tool, Tool::Pen | Tool::Eraser)) {
             let r = match self.tool {
                 Tool::Pen => self.pen_size * 0.5 * scale,
-                Tool::Eraser | Tool::Object => self.eraser_size * 0.5 * scale,
+                _ => self.eraser_size * 0.5 * scale,
             }
             .max(1.5);
             match self.tool {
@@ -1874,7 +1876,7 @@ impl App {
                     clip.circle_filled(h, r, Color32::from_white_alpha(120));
                     clip.circle_stroke(h, r, egui::Stroke::new(1.0, Color32::from_gray(90)));
                 }
-                Tool::Object => {}
+                Tool::Object | Tool::Scene => {}
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
@@ -1894,7 +1896,7 @@ impl App {
         }
         if self.obj_painting && (started || resp.dragged()) && !self.gesturing {
             if let (Some(q), Some(i)) = (q, self.sel_obj_index()) {
-                let cam = self.panel().camera;
+                let cam = self.cam();
                 let (tool, color, pen, er) = (self.tool, self.color.to_array(), self.pen_size, self.eraser_size);
                 let (mut cur, last) = (self.cur_mark, self.mark_last);
                 let min_step = 1.5 / scale.max(0.1);
@@ -1950,7 +1952,7 @@ impl App {
     fn model_canvas(&mut self, ui: &mut Ui, resp: &Response, rect: Rect, scale: f32, clip: &Painter) {
         let to_c = |pos: Pos2| [(pos.x - rect.min.x) / scale, (pos.y - rect.min.y) / scale];
         let to_s = |q: [f32; 2]| Pos2::new(rect.min.x + q[0] * scale, rect.min.y + q[1] * scale);
-        let cam = self.panel().camera;
+        let cam = self.cam();
         let Some(i) = self.sel_obj_index() else { return };
         let pos = resp.interact_pointer_pos();
         match self.model_tool {
@@ -2148,6 +2150,9 @@ impl App {
 
     /// The same, unless the person is drawing by hand here.
     fn ready_unless_drawing(&mut self) {
+        if self.tool == Tool::Scene || self.on_plane.is_some() {
+            return;
+        }
         let drawn = |d: &Drawing| !d.strokes.is_empty();
         if self.tool == Tool::Object || !self.target().is_some_and(drawn) {
             self.ready_models();
@@ -2225,6 +2230,11 @@ impl App {
         }
         let mut o = Object3D::new(t, pos, color);
         o.uid = crate::motion::new_uid();
+        let cam = self.panel().camera;
+        let c = if cam.straight() { cam.unproject(pos, cam.shift[2]) } else { [CANVAS_W * 0.5, CANVAS_H * 0.5, 0.0] };
+        o.pos = if cam.straight() { [c[0] - cam.shift[0], c[1] - cam.shift[1]] } else { [c[0], c[1]] };
+        o.grounded = true;
+        crate::stage::settle(&mut o, &cam);
         let mut idx = None;
         if let Some(d) = self.target_mut() {
             d.objects.push(o);
@@ -2254,15 +2264,15 @@ impl App {
     }
 
     fn library(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Bibliothèque d'objets").strong());
-        if ui.add_sized([172.,34.],egui::Button::new(RichText::new("Atelier 2D → 3D").color(Color32::WHITE).strong()).fill(ACCENT)).clicked(){
+        ui.label(RichText::new("Mes objets").strong());
+        if ui.add_sized([172.,34.],egui::Button::new(RichText::new("Atelier d'objets").color(Color32::WHITE).strong()).fill(ACCENT)).clicked(){
             self.playing=None;
             let mut pad=SketchPad::new(ui.ctx());
             pad.tab=GALLERY;
             self.pad=Some(pad);
         }
         ui.label(
-            RichText::new("Cliquez pour poser un objet, ou sur ✏ pour l’éditer en dessins dans l’atelier.")
+            RichText::new("Cliquez pour poser un objet, sur ✏ pour l’éditer en dessins dans l’atelier, sur 🗑 pour le supprimer.")
                 .small()
                 .color(TEXT_SOFT),
         );
@@ -2289,13 +2299,21 @@ impl App {
         let mut picked: Option<&'static Template> = None;
         let mut edited: Option<&'static Template> = None;
         let cam = obj3d::Camera::default();
-        let all = obj3d::templates();
+        // Samples stay in the workshop: only what the person made is here.
+        let all = crate::library::own();
+        if all.is_empty(){
+            ui.add_space(4.);
+            ui.label("Rien ici pour l’instant. Ouvrez l’atelier d’objets : partez d’un modèle d’exemple ou d’une feuille blanche, donnez-lui un nom, et il apparaîtra ici.");
+        }
+        self.removal.line(ui);
+        self.removal.window(ui.ctx());
         let mut categories=obj3d::categories();
+        categories.retain(|cat|all.iter().any(|t|t.category==*cat));
         categories.sort_by_key(|cat|*cat!=crate::library::MODELS);
         for cat in categories {
-            egui::CollapsingHeader::new(RichText::new(if cat=="Personnages" {"Humains"} else if cat=="Formes" {"Formes simples"} else {cat}).strong())
+            egui::CollapsingHeader::new(RichText::new(if cat==crate::library::MY_CATEGORY{"Poses enregistrées"}else{cat}).strong())
                 .id_salt(("libcat", cat))
-                .default_open(matches!(cat, "Personnages" | "Formes" | "Dinosaures" | crate::library::MY_CATEGORY | crate::library::MODELS))
+                .default_open(true)
                 .show(ui, |ui| {
                     egui::Grid::new(("lib", cat)).spacing([6.0, 2.0]).show(ui, |ui| {
                         let mut k = 0;
@@ -2318,8 +2336,9 @@ impl App {
                                 ui.horizontal(|ui|{
                                     ui.spacing_mut().item_spacing.x=3.;
                                     if ui.small_button("✏").on_hover_text(format!("Éditer dans l’atelier : {}",t.name)).clicked(){edited=Some(t);}
-                                    ui.add(egui::Label::new(RichText::new(t.name).small()).truncate());
+                                    if removal::bin(ui,t.name){self.removal.ask=Some(t);}
                                 });
+                                ui.add(egui::Label::new(RichText::new(t.name).small()).truncate());
                                 if resp
                                     .on_hover_text(format!("Ajouter : {}", t.name))
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2343,18 +2362,264 @@ impl App {
             self.playing=None;
             let mut pad=SketchPad::new(ui.ctx());
             pad.open(&Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[40,43,56,255]),None);
+            if pad.name.is_empty(){pad.name=t.name.into();}
+            pad.find_images(ui.ctx());
             pad.undo.clear();
             self.pad=Some(pad);
         }
     }
 
-    /// Camera of the current panel: lens and horizon (perspective of the 3D objects).
+    /// What the sheet shows: the camera of the case, or the one brought in front of a backdrop.
+    fn cam(&self) -> obj3d::Camera {
+        self.work_cam.unwrap_or(self.panel().camera)
+    }
+    fn plane_index(&self) -> Option<usize> {
+        let id = self.on_plane?;
+        self.panel().decor.iter().position(|p| p.id == id)
+    }
+    fn plane_name(&self, i: usize) -> String {
+        let d = &self.panel().decor;
+        let n = d[..=i].iter().filter(|p| p.axis == d[i].axis).count();
+        use crate::stage::Axis;
+        match d[i].axis {
+            Axis::X => format!("Fond X {n}"),
+            Axis::Y => format!("Fond Y {n}"),
+            Axis::Z => format!("Plafond {n}"),
+            Axis::Floor => "Sol (Z = 0)".into(),
+        }
+    }
+    fn face_plane(&mut self, on: bool) {
+        let cam = self.panel().camera;
+        self.work_cam = self.plane_index().filter(|_| on).map(|i| self.panel().decor[i].facing(&cam));
+        self.view_zoom = 1.0;
+        self.view_pan = Vec2::ZERO;
+    }
+    fn paint_plane(&mut self, id: u64) {
+        self.playing = None;
+        self.on_plane = Some(id);
+        self.tool = Tool::Pen;
+        self.paint_obj = false;
+        self.sb_view = SbView::Draw;
+        self.face_plane(true);
+    }
+    /// Draws on the ground: its backdrop is created the first time.
+    fn paint_floor(&mut self) {
+        use crate::stage::Axis;
+        let floor = |s: &Self| s.panel().decor.iter().find(|p| p.axis == Axis::Floor).map(|p| p.id);
+        if floor(self).is_none() {
+            self.add_plane(Axis::Floor);
+        }
+        if let Some(id) = floor(self) {
+            self.paint_plane(id);
+        }
+    }
+    fn stop_plane(&mut self) {
+        self.on_plane = None;
+        self.work_cam = None;
+        self.stroking = false;
+    }
+    fn add_plane(&mut self, axis: crate::stage::Axis) {
+        self.push_undo();
+        let p = &mut self.project.panels[self.sel_panel];
+        let new = crate::stage::Plane::new(axis, &p.decor);
+        p.decor.push(new);
+    }
+
+    /// Over the last backdrop: the edges, and the pencil lines of the other images.
+    fn draw_under(&self, clip: &Painter, rect: Rect, scale: f32, others: &[(Cow<Drawing>, obj3d::Camera, Color32, f32)]) {
+        self.draw_planes(clip, rect, scale);
+        for (d, _, tint, alpha) in others {
+            paint_strokes(clip, rect, d.strokes.iter(), Some(*tint), *alpha);
+        }
+    }
+
+    /// Edges of the backdrops, only while the scene is being set up.
+    fn draw_planes(&self, clip: &Painter, rect: Rect, scale: f32) {
+        if self.tool != Tool::Scene && self.on_plane.is_none() {
+            return;
+        }
+        let cam = self.cam();
+        for (i, p) in self.panel().decor.iter().enumerate() {
+            if p.hidden || self.on_plane.is_some_and(|id| id != p.id) {
+                continue;
+            }
+            let mut pts: Vec<Pos2> = p.frame(&cam).iter().map(|q| rect.min + Vec2::new(q[0], q[1]) * scale).collect();
+            if pts.len() < 3 {
+                continue;
+            }
+            let col = if self.on_plane.is_some() { ACCENT } else { GUIDE_TINT };
+            let at = pts.iter().copied().fold(Pos2::new(f32::MAX, f32::MAX), |a, b| Pos2::new(a.x.min(b.x), a.y.min(b.y)));
+            pts.push(pts[0]);
+            clip.line(pts, egui::Stroke::new(1.5, col.gamma_multiply(0.8)));
+            let v = clip.clip_rect().shrink(8.0);
+            let at = Pos2::new(at.x.clamp(v.min.x, v.max.x - 60.0), at.y.clamp(v.min.y + 14.0 * i as f32, v.max.y));
+            clip.text(at + Vec2::new(4.0, 2.0), Align2::LEFT_TOP, self.plane_name(i), egui::FontId::proportional(12.0), col);
+        }
+    }
+
+    /// The wheel, with the camera in hand.
+    fn zoom_camera(&mut self, turn: f32, now: f64) {
+        let mut c = self.cam();
+        c.zoom = (c.zoom * (turn * 0.0025).exp()).clamp(CAM_ZOOM[0], CAM_ZOOM[1]);
+        if turn == 0.0 || self.orbit.is_some() || c.zoom == self.cam().zoom {
+            return;
+        }
+        if now - self.wheel_at > 0.6 && self.work_cam.is_none() {
+            self.push_undo();
+        }
+        self.wheel_at = now;
+        self.set_cam(c);
+    }
+    /// Turns or slides the camera with the pointer. True while it does.
+    fn orbit_canvas(&mut self, ui: &Ui, resp: &Response, scale: f32) -> bool {
+        let (right, middle, shift) = ui.input(|i| {
+            (i.pointer.secondary_down(), i.pointer.button_down(egui::PointerButton::Middle), i.modifiers.shift)
+        });
+        if resp.drag_started() && !self.gesturing && (right || middle || self.tool == Tool::Scene) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if self.work_cam.is_none() {
+                    self.push_undo();
+                }
+                self.orbit = Some((!(middle || shift), p));
+                self.wheel_at = f64::MIN;
+                self.stroke_changed = false;
+            }
+        }
+        let Some((turn, last)) = self.orbit else {
+            if self.tool == Tool::Scene && resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            return false;
+        };
+        if let (true, false, Some(p)) = (resp.dragged(), self.gesturing, resp.interact_pointer_pos()) {
+            let d = p - last;
+            let mut c = self.cam();
+            if turn {
+                c.yaw = wrap_angle(c.yaw - d.x * 0.008);
+                c.pitch = (c.pitch + d.y * 0.008).clamp(0.0, std::f32::consts::FRAC_PI_2);
+            } else {
+                let k = (1.0 + c.shift[2] / c.dist()).max(0.05) / (scale * c.zoom);
+                c.shift[0] += d.x * k;
+                c.shift[1] += d.y * k;
+            }
+            if d != Vec2::ZERO {
+                self.set_cam(c);
+                self.stroke_changed = true;
+            }
+            self.orbit = Some((turn, p));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if !resp.dragged() || self.gesturing {
+            self.orbit = None;
+            if !self.stroke_changed && self.work_cam.is_none() {
+                self.undo.pop();
+            }
+        }
+        true
+    }
+    fn set_cam(&mut self, c: obj3d::Camera) {
+        if let Some(w) = &mut self.work_cam {
+            *w = c;
+        } else {
+            self.project.panels[self.sel_panel].camera = c;
+            self.dirty = true;
+        }
+    }
+
+    /// Pencil and eraser on a backdrop.
+    fn paint_on_plane(&mut self, resp: &Response, q: Option<[f32; 2]>, straight: bool) {
+        let Some(i) = self.plane_index() else { return };
+        let cam = self.cam();
+        if resp.drag_started() && !self.gesturing {
+            self.push_undo();
+            self.stroking = true;
+            self.stroke_changed = false;
+            self.cur_mark = None;
+        }
+        if self.stroking && resp.dragged() && !self.gesturing {
+            let (tool, color, pen, er) = (self.tool, self.color.to_array(), self.pen_size, self.eraser_size);
+            let plane = &mut self.project.panels[self.sel_panel].decor[i];
+            match q.and_then(|q| plane.hit(q, &cam)) {
+                None => self.cur_mark = None,
+                Some((uv, k)) if tool == Tool::Eraser => {
+                    let mut d = Drawing { strokes: std::mem::take(&mut plane.strokes), objects: vec![] };
+                    self.stroke_changed |= d.erase_at(uv, er * 0.5 * k);
+                    plane.strokes = d.strokes;
+                }
+                Some((uv, k)) => {
+                    match self.cur_mark.and_then(|m| plane.strokes.get_mut(m)) {
+                        Some(s) if straight => s.pts = densify(s.pts[0], uv),
+                        Some(s) => {
+                            let a = s.pts[s.pts.len() - 1];
+                            if (a[0] - uv[0]).hypot(a[1] - uv[1]) >= 1.5 * k {
+                                s.pts.push(uv);
+                            }
+                        }
+                        None => {
+                            plane.strokes.push(Stroke { pts: vec![uv], color, width: pen * k });
+                            self.cur_mark = Some(plane.strokes.len() - 1);
+                        }
+                    }
+                    self.stroke_changed = true;
+                }
+            }
+            self.dirty |= self.stroke_changed;
+        }
+        if self.stroking && (resp.drag_stopped() || self.gesturing) {
+            self.stroking = false;
+            self.cur_mark = None;
+            if !self.stroke_changed {
+                self.undo.pop();
+            }
+        }
+    }
+
+    /// Camera, ground and backdrops of the case.
     fn camera_ui(&mut self, ui: &mut Ui) {
         let before = self.panel().camera;
         let mut c = before;
+        let g = before.ground.unwrap_or(crate::stage::GROUND);
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let open = self.tool == Tool::Scene;
         egui::CollapsingHeader::new(RichText::new("📷 Caméra et perspective").strong())
-            .id_salt("camera")
+            .id_salt(("camera", open))
+            .default_open(open)
             .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let view = |yaw: f32, pitch: f32, horizon: f32, shift: [f32; 3]| obj3d::Camera { yaw, pitch, horizon, shift, zoom: 1.0, ..before };
+                    for (name, tip, v) in [
+                        ("En coupe", "De face, au ras du sol : le sol est un trait", view(0.0, 0.0, g, [0.0; 3])),
+                        ("De côté", "Depuis la droite, au ras du sol", view(quarter, 0.0, g, [0.0; 3])),
+                        ("Trois quarts", "De biais et d'un peu plus haut : le sol se voit", view(0.6, 0.3, 270.0, [0.0; 3])),
+                        ("Plongée", "De face et d'en haut", view(0.0, 0.55, 270.0, [0.0, -60.0, 0.0])),
+                        ("Du dessus", "À la verticale, comme un plan", view(0.0, quarter, 270.0, [0.0, 270.0 - g + 120.0, 700.0])),
+                    ] {
+                        if ui.button(name).on_hover_text(tip).clicked() {
+                            c = v;
+                        }
+                    }
+                });
+                ui.add(
+                    egui::Slider::new(&mut c.zoom, CAM_ZOOM[0]..=CAM_ZOOM[1])
+                        .logarithmic(true)
+                        .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                        .custom_parser(|t| t.trim().trim_end_matches('%').trim().replace(',', ".").parse::<f64>().ok().map(|v| v / 100.0))
+                        .text("🔍 Zoom"),
+                )
+                .on_hover_text("Agrandit l'image du film sans changer la perspective. Avec l'outil Scène, la molette fait la même chose.");
+                angle_slider(ui, &mut c.yaw, "Tourner autour");
+                ui.add(
+                    egui::Slider::new(&mut c.pitch, 0.0..=quarter)
+                        .custom_formatter(|v, _| format!("{:.0}°", v.to_degrees()))
+                        .text("Vue d'en haut"),
+                );
+                let mut near = 0.0 - c.shift[2];
+                if ui.add(egui::Slider::new(&mut near, -3000.0..=700.0).custom_formatter(|v, _| format!("{v:.0}")).text("Reculer / avancer")).changed() {
+                    c.shift[2] = -near;
+                }
+                for (k, name) in ["Décaler ↔", "Décaler ↕"].iter().enumerate() {
+                    ui.add(egui::Slider::new(&mut c.shift[k], -900.0..=900.0).custom_formatter(|v, _| format!("{v:.0}")).text(*name));
+                }
                 ui.add(
                     egui::Slider::new(&mut c.focal_mm, 12.0..=300.0)
                         .logarithmic(true)
@@ -2363,26 +2628,28 @@ impl App {
                         .text("Focale"),
                 )
                 .on_hover_text("Courte : perspective forte (grand angle). Longue : perspective écrasée (téléobjectif).");
-                ui.add(
-                    egui::Slider::new(&mut c.horizon, -200.0..=CANVAS_H + 200.0)
+                let mut eyes = g - c.horizon;
+                let r = ui.add(
+                    egui::Slider::new(&mut eyes, -100.0..=600.0)
                         .custom_formatter(|v, _| format!("{v:.0}"))
-                        .text("Ligne d'horizon"),
-                )
-                .on_hover_text("Hauteur des yeux de la caméra sur l'image : haut = vue plongeante, bas = contre-plongée.");
-                ui.checkbox(&mut c.show_horizon, "Afficher l'horizon et le point de fuite");
-                if ui.button("Caméra par défaut").clicked() {
-                    c = obj3d::Camera {
-                        show_horizon: c.show_horizon,
-                        ..Default::default()
-                    };
+                        .text("Hauteur des yeux"),
+                );
+                if r.changed() {
+                    c.horizon = g - eyes;
                 }
+                r.on_hover_text("0 : au ras du sol, qui est vu comme un trait. Plus haut, on commence à le voir.");
+                ui.checkbox(&mut c.ground_line, "Sol visible dans le film")
+                    .on_hover_text("Décoché : le sol sert seulement de repère pendant le travail");
+                ui.checkbox(&mut c.show_horizon, "Afficher l'horizon et le point de fuite");
                 ui.label(
-                    RichText::new("La caméra vaut pour la case et toutes les images de sa scène.")
+                    RichText::new("La caméra vaut pour la case et toutes les images de sa scène. D'une case à la suivante, elle se déplace à la lecture. Les traits de crayon posés sur la feuille, eux, ne bougent pas : pour un décor qui suit la caméra, peignez sur un plan de fond.")
                         .small()
                         .color(TEXT_SOFT),
                 );
             });
-        if c != before {
+        // Showing a slider may round its value: only what the person does counts.
+        let acting = ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::AccessKitActionRequest(_))));
+        if c != before && acting && self.orbit.is_none() {
             if !self.cam_ui_session {
                 self.push_undo();
                 self.cam_ui_session = true;
@@ -2390,16 +2657,186 @@ impl App {
             self.project.panels[self.sel_panel].camera = c;
             self.dirty = true;
         }
+        self.fades_ui(ui, open);
+        self.planes_ui(ui, open);
+    }
+
+    /// The whole picture comes out of a colour, or goes into one.
+    fn fades_ui(&mut self, ui: &mut Ui, open: bool) {
+        let p = self.panel();
+        let images = p.planned_images(self.project.fps).max(p.animated_images());
+        let long = images as f32 / self.project.fps.max(1) as f32;
+        let mut fades = p.fades;
+        let mut changed = false;
+        egui::CollapsingHeader::new(RichText::new("🎬 Fondu de la scène").strong())
+            .id_salt(("fades", open))
+            .default_open(open)
+            .show(ui, |ui| {
+                ui.label(RichText::new("Toute l’image sort d’une couleur ou s’y perd. Se voit à la lecture et dans le film.").small().color(TEXT_SOFT));
+                for (k, (name, color)) in [("Fondu au début", "Couleur initiale"), ("Fondu à la fin", "Couleur finale")].into_iter().enumerate() {
+                    let mut on = fades[k].is_some();
+                    if ui.checkbox(&mut on, name).changed() {
+                        fades[k] = on.then_some(crate::haze::Dissolve { color: [0; 3], secs: long.min(1.0) });
+                        changed = true;
+                    }
+                    let Some(f) = &mut fades[k] else { continue };
+                    ui.indent(name, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(color);
+                            changed |= ui.color_edit_button_srgb(&mut f.color).changed();
+                        });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut f.secs, 0.1..=long.max(0.2))
+                                    .clamping(egui::SliderClamping::Edits)
+                                    .custom_formatter(|v, _| format!("{v:.1} s").replace('.', ","))
+                                    .custom_parser(|t| t.trim_end_matches('s').trim().replace(',', ".").parse().ok())
+                                    .text("Durée du fondu"),
+                            )
+                            .on_hover_text("Au plus, la durée de la case")
+                            .changed();
+                    });
+                }
+                if images < 2 && fades != [None; 2] {
+                    ui.label(RichText::new("Cette case n’a qu’une image : allongez-la pour voir le fondu.").small().color(TEXT_SOFT));
+                }
+            });
+        if changed {
+            if !self.cam_ui_session {
+                self.push_undo();
+                self.cam_ui_session = true;
+            }
+            self.project.panels[self.sel_panel].fades = fades;
+            self.dirty = true;
+        }
+    }
+
+    fn planes_ui(&mut self, ui: &mut Ui, open: bool) {
+        use crate::stage::Axis;
+        egui::CollapsingHeader::new(RichText::new("🖼 Plans à peindre").strong())
+            .id_salt(("planes", open))
+            .default_open(open)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Des panneaux transparents sur lesquels on peint le décor : verticaux, au plafond ou par terre. Un plan cache ce qui est derrière lui, sauf là où il est transparent.")
+                        .small()
+                        .color(TEXT_SOFT),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("✚ Fond X (de face)").on_hover_text("De gauche à droite. Rapprochez-le pour le faire passer devant les modèles.").clicked() {
+                        self.add_plane(Axis::X);
+                    }
+                    if ui.button("✚ Fond Y (de côté)").on_hover_text("Comme un mur latéral, qui s'éloigne").clicked() {
+                        self.add_plane(Axis::Y);
+                    }
+                    if ui.button("✚ Plafond").on_hover_text("Un plan horizontal, au-dessus de la scène").clicked() {
+                        self.add_plane(Axis::Z);
+                    }
+                    if ui.button("🖌 Dessiner sur le sol").on_hover_text("Un plan horizontal qui reste toujours au niveau du sol").clicked() {
+                        self.paint_floor();
+                    }
+                });
+                ui.checkbox(&mut self.on_grid, "Aligner sur la grille")
+                    .on_hover_text("Les plans se déplacent de carreau en carreau");
+                let acting = ui.input(|i| i.pointer.any_down() || i.pointer.any_released() || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::AccessKitActionRequest(_))));
+                let before = self.panel().camera;
+                let mut c = before;
+                fog_ui(ui, &mut c);
+                if c.fog != before.fog && acting {
+                    if !self.cam_ui_session {
+                        self.push_undo();
+                        self.cam_ui_session = true;
+                    }
+                    self.project.panels[self.sel_panel].camera.fog = c.fog;
+                    self.dirty = true;
+                }
+                let mut remove = None;
+                let mut paint = None;
+                for i in 0..self.panel().decor.len() {
+                    let name = self.plane_name(i);
+                    let before = self.panel().decor[i].clone();
+                    let mut p = crate::stage::Plane { strokes: vec![], ..before.clone() };
+                    let painting = self.on_plane == Some(p.id);
+                    ui.push_id(("plane", p.id), |ui| {
+                        ui.add_space(4.0);
+                        egui::Frame::new().fill(if painting { ACCENT_SOFT } else { Color32::WHITE }).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).strong());
+                                if ui.button("🖌 Peindre dessus").clicked() {
+                                    paint = Some(p.id);
+                                }
+                                if ui.button("🗑").on_hover_text("Supprimer ce plan et sa peinture").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                            // Shown from the middle of the grid, where 0 is one of its lines.
+                            let (range, zero, text) = match p.axis {
+                                Axis::X => (-400.0..=2000.0, 0.0, "Éloignement (axe Y)"),
+                                Axis::Y => (-1400.0..=1400.0, CANVAS_W * 0.5, "Place (axe X)"),
+                                Axis::Z | Axis::Floor => (50.0..=1500.0, 0.0, "Hauteur (axe Z)"),
+                            };
+                            if p.axis == Axis::Floor {
+                                ui.label(RichText::new("Bloqué au niveau du sol. En coupe, il se voit par la tranche : montez la caméra pour voir le dessin.").small().color(TEXT_SOFT));
+                            } else {
+                                let mut v = p.at - zero;
+                                let low = *range.start();
+                                if ui.add(egui::Slider::new(&mut v, range).custom_formatter(|v, _| format!("{:.0}", v + 0.0)).text(text)).on_hover_text(if p.axis == Axis::X { "0 : à la place des modèles. Au-dessous, le plan passe devant eux ; au-dessus, derrière." } else { "Ce qui est de l’autre côté du plan est caché par sa peinture" }).changed() && acting {
+                                    p.at = zero + if self.on_grid { crate::stage::align(v, 0.0).max(low) } else { v };
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                let mut clear = p.fill.is_none();
+                                if ui.checkbox(&mut clear, "Transparent").changed() {
+                                    p.fill = (!clear).then_some([205, 228, 245, 255]);
+                                }
+                                if let Some(f) = &mut p.fill {
+                                    let mut col = Color32::from_rgba_unmultiplied(f[0], f[1], f[2], f[3]);
+                                    if egui::color_picker::color_edit_button_srgba(ui, &mut col, egui::color_picker::Alpha::OnlyBlend).changed() {
+                                        *f = col.to_srgba_unmultiplied();
+                                    }
+                                }
+                                let mut seen = !p.hidden;
+                                ui.checkbox(&mut seen, "Visible");
+                                p.hidden = !seen;
+                            });
+                            plane_effects(ui, &mut p, self.panel().camera.fog.is_some());
+                        });
+                    });
+                    let was = crate::stage::Plane { strokes: vec![], ..before.clone() };
+                    // Showing a slider may round its value: only what the person does counts.
+                    if p != was && acting {
+                        if !self.cam_ui_session {
+                            self.push_undo();
+                            self.cam_ui_session = true;
+                        }
+                        let q = &mut self.project.panels[self.sel_panel].decor[i];
+                        *q = crate::stage::Plane { strokes: std::mem::take(&mut q.strokes), ..p };
+                        self.dirty = true;
+                        if painting && self.work_cam.is_some() {
+                            self.face_plane(true);
+                        }
+                    }
+                }
+                if let Some(id) = paint {
+                    self.paint_plane(id);
+                }
+                if let Some(i) = remove {
+                    self.push_undo();
+                    self.project.panels[self.sel_panel].decor.remove(i);
+                }
+            });
     }
 
     /// Selection box and handles of the selected object, on screen.
     fn obj_handles(&self, rect: Rect, scale: f32) -> Option<(Rect, Vec<(ObjDrag, Pos2)>)> {
         let i = self.sel_obj_index()?;
         let o = self.target()?.objects.get(i)?;
-        let cam = self.panel().camera;
+        let cam = self.cam();
         let to_screen = |q: [f32; 2]| Pos2::new(rect.min.x + q[0] * scale, rect.min.y + q[1] * scale);
         let bb = o.bounds(&cam)?;
         let r = Rect::from_min_max(to_screen([bb[0], bb[1]]), to_screen([bb[2], bb[3]])).expand(6.0);
+        let center = to_screen(cam.near(cam.view().apply(o.place())));
         let mut handles = Vec::new();
         // only the main joints, and never two dots on top of each other
         let names = o.template().map(|t| &t.bones);
@@ -2433,21 +2870,24 @@ impl App {
         }
         handles.extend(turn);
         handles.push((ObjDrag::Rotate, r.center_top() - Vec2::new(0.0, 24.0)));
+        if cam.ground.is_some() {
+            handles.push((ObjDrag::Lift, r.left_center() - Vec2::new(14.0, 0.0)));
+        }
         handles.push((
             ObjDrag::StretchX {
-                center: to_screen(o.pos),
+                center,
             },
             r.right_center(),
         ));
         handles.push((
             ObjDrag::StretchY {
-                center: to_screen(o.pos),
+                center,
             },
             r.center_bottom(),
         ));
         handles.push((
             ObjDrag::Scale {
-                center: to_screen(o.pos),
+                center,
             },
             r.right_bottom(),
         ));
@@ -2469,7 +2909,7 @@ impl App {
                     (Some(d), Some(i)) => Some((i, d)),
                     _ => {
                         let q = [(pos.x - rect.min.x) / scale, (pos.y - rect.min.y) / scale];
-                        let cam = self.panel().camera;
+                        let cam = self.cam();
                         let hit_in = |objs: &[Object3D]| {
                             objs.iter()
                                 .enumerate()
@@ -2513,6 +2953,12 @@ impl App {
                         }
                         self.obj_drag = Some(d);
                         self.obj_last = pos;
+                        let cam_now = self.panel().camera;
+                        if let Some(o) = self.target().and_then(|d| d.objects.get(i)) {
+                            // Whatever starts above the ground can't be pushed through it.
+                            let above = crate::stage::height(o, &cam_now).is_some_and(|h| h >= 0.0);
+                            (self.drag_y, self.drag_down) = (o.pos[1], o.grounded || above);
+                        }
                         self.stroke_changed = copied;
                     }
                     None => self.sel_obj = None,
@@ -2525,19 +2971,43 @@ impl App {
             {
                 let prev = self.obj_last;
                 let delta = pos - prev;
-                let cam = self.panel().camera;
+                let cam = self.cam();
                 let mut changed = false;
                 let pose = self.target().and_then(|d| d.objects.get(i)).map(crate::motion::Pose::of);
+                let free = self.free_turn || ui.input(|i| i.modifiers.shift);
+                let (mut y, was) = (self.drag_y, self.drag_down);
                 if delta != Vec2::ZERO {
                     if let Some(o) = self.target_mut().and_then(|d| d.objects.get_mut(i)) {
                         match drag {
                             ObjDrag::Move => {
-                                o.pos[0] += delta.x / scale;
-                                o.pos[1] += delta.y / scale;
+                                let v = cam.view();
+                                if cam.pitch > 0.14 {
+                                    // Seen from above: the model slides on the ground, or level with it.
+                                    let to = cam.see(o.place()).map(|q| [q[0] + delta.x / scale, q[1] + delta.y / scale]);
+                                    if let Some(b) = to.and_then(|q| crate::stage::level(q, o.pos[1], &cam)) {
+                                        o.pos[0] = b[0];
+                                        o.depth = -b[2];
+                                    }
+                                } else {
+                                    let k = (1.0 + v.apply(o.place())[2] / cam.dist()).max(0.05) / (scale * cam.zoom);
+                                    let d = obj3d::mv(&obj3d::transpose(&v.m), [delta.x * k, delta.y * k, 0.0]);
+                                    o.pos[0] += d[0];
+                                    o.depth -= d[2];
+                                    y += d[1];
+                                    crate::stage::drop_at(o, y, was, &cam);
+                                }
+                            }
+                            ObjDrag::Lift => {
+                                let v = cam.view();
+                                let k = (1.0 + v.apply(o.place())[2] / cam.dist()).max(0.05) / (scale * cam.zoom);
+                                y += delta.y * k / cam.pitch.cos().max(0.3);
+                                crate::stage::drop_at(o, y, was, &cam);
                             }
                             ObjDrag::Rotate => {
                                 o.rot[0] = wrap_angle(o.rot[0] - delta.x * 0.012);
-                                o.rot[1] = wrap_angle(o.rot[1] - delta.y * 0.012);
+                                if free {
+                                    o.rot[1] = wrap_angle(o.rot[1] - delta.y * 0.012);
+                                }
                             }
                             ObjDrag::Scale { center } => {
                                 let d0 = prev.distance(center).max(4.0);
@@ -2562,9 +3032,11 @@ impl App {
                                 o.stretch[1] = (o.stretch[1] * d1 / d0).clamp(0.15, 5.0);
                             }
                         }
+                        crate::stage::settle(o, &cam);
                         changed = true;
                     }
                 }
+                self.drag_y = y;
                 self.obj_last = pos;
                 if changed {
                     if let Some(pose) = pose {
@@ -2638,6 +3110,17 @@ impl App {
                         clip.line_segment([*h + a, *h + c], w);
                     }
                 }
+                ObjDrag::Lift => {
+                    let up = Color32::from_rgb(40, 150, 110);
+                    clip.circle_filled(*h, if hot { 11.0 } else { 9.5 }, up);
+                    let w = egui::Stroke::new(1.8, Color32::WHITE);
+                    clip.line_segment([*h - Vec2::new(0.0, 5.5), *h + Vec2::new(0.0, 5.5)], w);
+                    for y in [-5.5f32, 5.5] {
+                        for x in [-3.0, 3.0] {
+                            clip.line_segment([*h + Vec2::new(0.0, y), *h + Vec2::new(x, y - 3.0 * y.signum())], w);
+                        }
+                    }
+                }
                 ObjDrag::Move => {}
             }
         }
@@ -2680,12 +3163,13 @@ impl App {
                     return;
                 };
                 let mut o = before.clone();
+                let ground_cam = self.panel().camera;
                 let mut action = 0;
                 ui.label(RichText::new(format!("🧩 {}", if !o.model_name.is_empty(){o.model_name.as_str()}else if o.ink.is_empty()||o.link.is_some(){t.name}else{"Croquis en volume"})).strong().size(15.0));
                 ui.label(
                     RichText::new(
                         "Sur le dessin : glissez l'objet pour le déplacer, le rond orange pour le \
-                         tourner en 3D, le carré pour la taille, les poignées des côtés pour l'étirer, \
+                         tourner, la flèche verte pour le soulever, le carré pour la taille, les poignées des côtés pour l'étirer, \
                          les ronds bleus pour plier tête et membres.",
                     )
                     .small()
@@ -2703,23 +3187,25 @@ impl App {
                     ui.strong("Brosse");
                     brush_picker(ui,&mut o.brush);
                 });
-                if ui.button("✏ Éditer dans l’atelier 2D → 3D").clicked(){
+                if ui.button("✏ Éditer dans l’atelier d’objets").clicked(){
                     self.playing=None;
                     let mut pad=SketchPad::new(ui.ctx());
                     pad.open(&o,Some(i));
+                    pad.find_images(ui.ctx());
                     pad.undo.clear();
                     self.pad=Some(pad);
                 }
                 if !o.ink.is_empty() {
-                    if o.link.is_some()&&t.jaw.is_some(){ui.add(egui::Slider::new(&mut o.face.mouth_open,0.0..=1.).text("Bouche ouverte"));}
+                    mouth_ui::talk(ui,&mut o);
                     ui.add(egui::Slider::new(&mut o.stretch[2],0.45..=1.8).text("Profondeur"));
                     if !o.profile.is_empty(){
                         let mut k=o.profile_strength.unwrap_or(1.);
                         let old=k;
-                        profile_control(ui,&mut k);
+                        {let side=o.sideways();profile_control(ui,&mut k,side);}
                         if k!=old{o.profile_strength=Some(k);}
                     }
                     if o.link.is_none(){ui.add(egui::Slider::new(&mut o.roundness,0.0..=1.).text("Galbe"));}
+                    parts::parts_of(ui,&mut o);
                 } else {
                 if t.is_studio() || t.id == "tete" {
                     let s = &mut o.style;
@@ -2770,6 +3256,7 @@ impl App {
                 if matches!(t.id,"trex"|"raptor") {
                     ui.add(egui::Slider::new(&mut o.face.mouth_open,0.0..=1.0).text("Mâchoire"));
                 }
+                mouth_ui::talk(ui,&mut o);
                 egui::Frame::new().fill(ACCENT_SOFT).corner_radius(6.0).inner_margin(6.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if ui
@@ -2936,14 +3423,35 @@ impl App {
                 egui::CollapsingHeader::new("Orientation et taille")
                     .default_open(true)
                     .show(ui, |ui| {
-                        angle_slider(ui, &mut o.rot[0], "Tourner");
+                        if let Some(h0) = crate::stage::height(&o, &ground_cam) {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut o.grounded, "Aimanté au sol")
+                                    .on_hover_text("Le modèle reste posé par terre quand vous le tournez, le pliez ou l'agrandissez")
+                                    .changed()
+                                {
+                                    crate::stage::settle(&mut o, &ground_cam);
+                                }
+                            });
+                            let mut h = h0;
+                            let s = egui::Slider::new(&mut h, h0.min(0.0)..=600.0)
+                                .custom_formatter(|v, _| format!("{v:.0}"))
+                                .text("Hauteur (axe Z)");
+                            if ui.add(s).changed() && (h - h0).abs() > 0.01 {
+                                o.pos[1] -= h - h0;
+                                o.grounded = h.abs() < 0.5;
+                            }
+                        }
+                        ui.checkbox(&mut self.free_turn, "Rotation libre")
+                            .on_hover_text("Décoché : sur le dessin, le rond orange tourne le modèle seulement autour de l'axe vertical (Z)");
+                        angle_slider(ui, &mut o.rot[0], "Tourner (axe Z)");
                         angle_slider(ui, &mut o.rot[1], "Basculer");
                         angle_slider(ui, &mut o.rot[2], "Incliner");
                         ui.add(egui::Slider::new(&mut o.size, 10.0..=400.0).custom_formatter(|v, _| format!("{v:.0}")).text("Taille"));
                         ui.add(
-                            egui::Slider::new(&mut o.depth, -300.0..=300.0)
+                            egui::Slider::new(&mut o.depth, -1500.0..=600.0)
                                 .custom_formatter(|v, _| format!("{v:.0}"))
-                                .text("Devant / derrière"),
+                                .text("Devant / derrière (axe Y)"),
                         )
                         .on_hover_text("Les objets placés devant cachent ceux de derrière");
                     });
@@ -2968,8 +3476,8 @@ impl App {
                                 .small()
                                 .color(Color32::from_gray(90)),
                             );
-                            for (bi, bd) in t.bones.iter().enumerate().skip(1) {
-                                egui::CollapsingHeader::new(o.anatomy.label(bi,bd.name))
+                            for (bi, name) in o.joint_names() {
+                                egui::CollapsingHeader::new(name)
                                     .id_salt(("bone", bi))
                                     .show(ui, |ui| {
                                         let mut j = o.joint(bi);
@@ -3042,6 +3550,7 @@ impl App {
                         self.push_undo();
                         self.obj_ui_session = true;
                     }
+                    crate::stage::settle(&mut o, &ground_cam);
                     if let Some(d) = self.target_mut() {
                         d.objects[i] = o.clone();
                     }
@@ -3052,6 +3561,7 @@ impl App {
                     9 => {
                         self.push_undo();
                         let n = crate::motion::wear_everywhere(&mut self.project, &o);
+                        crate::stage::settle_all(&mut self.project, o.uid);
                         if n == 0 { self.undo.pop(); }
                         self.say(ui.ctx(), if n == 0 { "Ce modèle a déjà la même apparence partout.".to_string() } else { format!("Apparence appliquée à {n} image(s).") });
                     }
@@ -3079,7 +3589,7 @@ impl App {
                     }
                     3 => {
                         self.push_undo();
-                        let cam = self.panel().camera;
+                        let cam = self.cam();
                         if let Some(d) = self.target_mut() {
                             let s = obj3d::strokes_of(&d.objects, i, &cam);
                             d.strokes.extend(s);
@@ -3312,9 +3822,11 @@ impl App {
     fn draw_path(&self,clip:&Painter,rect:Rect,scale:f32){
         if self.mode!=Mode::Animation||self.tool!=Tool::Object{return}
         let Some(o)=self.sel_obj_index().and_then(|i|self.target()?.objects.get(i)) else{return};
+        let cam=self.cam();
         let way:Vec<(usize,bool,Pos2)>=self.panel().frames.iter().enumerate().filter_map(|(i,f)|{
             let q=f.drawing.objects.iter().find(|q|q.uid==o.uid&&o.uid!=0)?;
-            Some((i,f.auto,rect.min+Vec2::new(q.pos[0],q.pos[1])*scale))
+            let s=cam.see(q.place())?;
+            Some((i,f.auto,rect.min+Vec2::new(s[0],s[1])*scale))
         }).collect();
         if way.len()<2||way.iter().all(|w|w.2.distance(way[0].2)<2.){return}
         clip.line(way.iter().map(|w|w.2).collect(),egui::Stroke::new(1.5,ACCENT.gamma_multiply(0.6)));
@@ -3331,8 +3843,9 @@ impl App {
         let (id,after)=(o.uid,crate::motion::Pose::of(o));
         if id==0||after==*before{return}
         let from=self.sel_frame+1;
+        let cam=self.panel().camera;
         for f in self.project.panels[self.sel_panel].frames.iter_mut().skip(from){
-            for o in f.drawing.objects.iter_mut().filter(|o|o.uid==id){crate::motion::carry(before,&after,o);}
+            for o in f.drawing.objects.iter_mut().filter(|o|o.uid==id){crate::motion::carry(before,&after,o);crate::stage::settle(o,&cam);}
         }
     }
     /// A model going from one case to the next (used by the checks).
@@ -3353,9 +3866,123 @@ impl App {
         self.select_obj(0);
     }
 
+    /// For the preview pictures: a small scene with backdrops, from several places.
+    pub fn show_scene(&mut self,view:&str){
+        use crate::stage::{settle,Axis,Plane};
+        let mut p=Project::empty();
+        let mut c=p.panels[0].camera;
+        let mut put=|id:&str,x:f32,depth:f32,size:f32,turn:f32|{
+            let mut o=Object3D::new(obj3d::find(id).unwrap(),[x,300.],[40,43,56,255]);
+            o.uid=crate::motion::new_uid();o.depth=depth;o.size*=size;o.rot[0]+=turn;o.grounded=true;
+            settle(&mut o,&c);
+            p.panels[0].sketch.objects.push(o);
+        };
+        put("trex",330.,0.,0.6,0.);put("triceratops",700.,-420.,0.7,0.5);
+        let mut sky=Plane::new(Axis::X,&[]);
+        sky.at=600.;sky.fill=Some([222,238,248,255]);
+        let hill=|h:f32,a:f32|->Vec<[f32;2]>{(0..=80).map(|i|{let x=-400.+i as f32*22.;[x,440.-h-h*0.6*(i as f32*0.19+a).sin()]}).collect()};
+        for k in 0..40{sky.strokes.push(crate::model::Stroke{pts:hill(150.-k as f32*3.8,0.).iter().map(|q|[q[0],q[1].min(438.)]).collect(),color:[168,205,160,255],width:9.});}
+        sky.strokes.push(crate::model::Stroke{pts:vec![[1000.,60.]],color:[250,205,90,255],width:110.});
+        let mut wall=Plane::new(Axis::Y,&[]);
+        for t in 0..3{
+            let x=60.+t as f32*190.;
+            wall.strokes.push(crate::model::Stroke{pts:vec![[x,438.],[x+6.,300.]],color:[120,84,52,255],width:20.});
+            for k in 0..5{wall.strokes.push(crate::model::Stroke{pts:vec![[x-50.+k as f32*10.,290.-k as f32*24.],[x+60.-k as f32*10.,290.-k as f32*24.]],color:[70,140,90,255],width:30.});}
+        }
+        p.panels[0].decor=vec![sky,wall];
+        if matches!(view,"piece"|"sol"|"tranche"){
+            let mut floor=Plane::new(Axis::Floor,&[]);
+            for (x,w) in [(420.,120.),(420.,6.)]{
+                floor.strokes.push(crate::model::Stroke{pts:(0..=30).map(|i|{let z=-480.+i as f32*36.;[x+90.*(z*0.006).sin(),z]}).collect(),color:if w>50.{[214,190,150,255]}else{[250,246,236,255]},width:w});
+            }
+            floor.strokes.push(crate::model::Stroke{pts:vec![[800.,60.]],color:[120,185,225,255],width:220.});
+            let mut top=Plane::new(Axis::Z,&[]);
+            top.at=500.;
+            for k in 0..4{top.strokes.push(crate::model::Stroke{pts:vec![[80.,100.+k as f32*150.],[1180.,100.+k as f32*150.]],color:[150,120,95,255],width:26.});}
+            p.panels[0].decor.extend([floor,top]);
+        }
+        let q=std::f32::consts::FRAC_PI_2;
+        match view{
+            "coupe"|"tranche"=>{}
+            "cote"=>c.yaw=q,
+            "dessus"=>{c.pitch=q;c.horizon=270.;c.shift=[0.,-170.,300.];}
+            _=>{c.yaw=0.6;c.pitch=0.3;c.horizon=270.;}
+        }
+        if matches!(view,"brouillard"|"fondu"|"defile"|"effets"|"devant"){
+            use crate::haze::{Dissolve,Fog};
+            if view!="effets"{c=p.panels[0].camera;}
+            let Panel{decor:d,fades,..}=&mut p.panels[0];
+            if view=="brouillard"||view=="effets"{
+                c.fog=Some(Fog::default());
+                // The same trees, farther and farther.
+                let trees=d[1].strokes.clone();d.remove(1);
+                for k in 0..3{
+                    let mut far=Plane::new(Axis::X,&d[..]);
+                    far.at=100.+k as f32*250.;far.id=100+k as u64;
+                    for t in &trees{let mut t=t.clone();for q in &mut t.pts{q[0]+=k as f32*170.;}far.strokes.push(t);}
+                    d.push(far);
+                }
+                d[0].at=1100.;
+            }
+            if view=="devant"{
+                // The trees come in front of one of the animals.
+                let trees=d[1].strokes.clone();
+                d[1]=Plane::new(Axis::X,&[]);d[1].at=-60.;d[1].strokes=trees;
+                for t in &mut d[1].strokes{for q in &mut t.pts{q[0]+=150.;}}
+            }
+            if view=="fondu"{*fades=[Some(Dissolve{color:[0;3],secs:0.8}),Some(Dissolve{color:[255,240,200],secs:0.5})];}
+            if view=="defile"{
+                d[0].scroll=[-300.,0.];
+                d[0].now=crate::stage::Now::default();
+                p.fps=12;
+                let next=p.panels[0].clone();
+                p.panels.push(next);
+            }
+        }
+        p.panels[0].camera=c;
+        self.load(p);
+        self.tool=if view=="modele"{Tool::Object}else{Tool::Scene};
+        if view=="modele"{self.select_obj(0);}
+        if view=="peindre"{let id=self.panel().decor[0].id;self.paint_plane(id);}
+        if view=="sol"{self.paint_floor();}
+        if view=="zoom"{self.project.panels[0].camera.zoom=2.2;}
+        if view=="defile"{self.sel_panel=1;}
+        if view=="oignon"{
+            // The next image, one step further: the one before shows through, over the set.
+            self.mode=Mode::Animation;
+            self.add_frame(false);self.add_frame(false);
+            self.sel_frame=1;
+            let sketch=self.project.panels[0].sketch.clone();
+            let f=&mut self.project.panels[0].frames;
+            f[0].drawing=sketch;
+            f[1].drawing=f[0].drawing.clone();
+            f[1].drawing.objects[0].pos[0]+=90.;f[1].drawing.objects[1].depth-=130.;
+            self.show_guide=false;self.tool=Tool::Scene;
+        }
+    }
+    /// For the preview picture: flat screens among the cases.
+    pub fn show_cases(&mut self,view:&str){
+        use crate::still::{Picture,Still};
+        let photo=image::RgbaImage::from_fn(600,600,|x,y|{
+            let d=(x as f32-300.).hypot(y as f32-260.);
+            image::Rgba(if d<120.{[250,214,110,255]}else if y>430{[70,(120+x/8) as u8,90,255]}else{[(y/3) as u8+60,90,(200-y/5) as u8,255]})
+        });
+        let mut title=Panel::new(1);
+        title.title="Titre".into();title.still=Some(Still::plain());title.camera.ground_line=false;
+        for k in 0..3{title.sketch.strokes.push(Stroke{pts:(0..=40).map(|i|[260.+i as f32*11.,220.+k as f32*50.+16.*(i as f32*0.6+k as f32).sin()]).collect(),color:[255;4],width:14.});}
+        let mut card=Panel::new(3);
+        card.title="Coucher de soleil".into();card.camera.ground_line=false;
+        card.still=Picture::new(photo).ok().map(Still::image);
+        self.project.panels.insert(0,title);
+        self.project.panels.insert(2,card);
+        self.renumber();
+        self.tool=Tool::Pen;
+        self.sel_panel=if view=="fixe"{0}else{2};
+        if view=="planche"{self.sb_view=SbView::Sheet;}
+    }
     /// For the preview picture: a walk placed by hand, one image per case.
     pub fn show_images(&mut self,all:bool){
-        let mut o=Object3D::new(obj3d::find("trex").unwrap(),[230.,300.],[40,43,56,255]);
+        let mut o=Object3D::new(obj3d::find("chat").unwrap(),[230.,300.],[40,43,56,255]);
         o.uid=crate::motion::new_uid();
         self.project=Project::empty();
         self.project.panels[0].sketch.objects=vec![o];
@@ -3549,9 +4176,15 @@ impl eframe::App for App {
             self.sketch_dialog(ui);
             return;
         }
+        self.receive_stills(&ctx);
         self.shortcuts(&ctx);
         self.update_playback(&ctx);
         self.keep_selection();
+        if self.on_plane.is_some()
+            && (self.playing.is_some() || self.plane_index().is_none() || matches!(self.tool, Tool::Object | Tool::Scene))
+        {
+            self.stop_plane();
+        }
 
         egui::Panel::top("top")
             .frame(
@@ -3574,6 +4207,10 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(PANEL_BG).inner_margin(10))
             .show(ui, |ui| {
                 ScrollArea::vertical().id_salt("details_scroll").show(ui, |ui| {
+                    if self.tool == Tool::Scene {
+                        self.camera_ui(ui);
+                        ui.add_space(8.0);
+                    }
                     if self.tool == Tool::Object {
                         self.motion_ui(ui);
                         ui.add_space(8.0);
@@ -3599,6 +4236,9 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(DESK).inner_margin(12))
             .show(ui, |ui| self.center(ui));
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.case_drag = None;
+        }
 
         self.dialogs(&ctx);
 
@@ -3630,17 +4270,25 @@ fn tint_color(c: [u8; 4], tint: Option<Color32>, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+/// The whole picture, set included, scaled into `rect`.
+fn paint_set(p: &Painter, rect: Rect, d: &Drawing, cam: &obj3d::Camera, decor: &[crate::stage::Plane]) {
+    for l in &crate::stage::scene(&d.objects, &[], cam, decor).layers {
+        paint_strokes(p, rect, l.strokes.iter(), None, 1.0);
+    }
+    paint_strokes(p, rect, d.strokes.iter(), None, 1.0);
+}
+/// Seen through the paper, only the lines matter.
+fn lines_only(objects: &[Object3D]) -> std::borrow::Cow<'_, [Object3D]> {
+    if objects.iter().all(|o| o.paint.is_empty()) { return objects.into() }
+    let mut objects = objects.to_vec();
+    for o in &mut objects { o.paint.clear(); }
+    objects.into()
+}
+
 /// Draws a drawing scaled into `rect`.
 fn paint_drawing(p: &Painter, rect: Rect, d: &Drawing, cam: &obj3d::Camera, tint: Option<Color32>, alpha: f32) {
-    if tint.is_some()&&d.objects.iter().any(|o|!o.paint.is_empty()) {
-        // Seen through the paper, only the lines matter.
-        let mut objects=d.objects.clone();
-        for o in &mut objects{o.paint.clear();}
-        paint_strokes(p, rect, obj3d::strokes(&objects, cam).iter(), tint, alpha);
-    } else if !d.objects.is_empty() {
-        let os = obj3d::strokes(&d.objects, cam);
-        paint_strokes(p, rect, os.iter(), tint, alpha);
-    }
+    let objects = if tint.is_some() { lines_only(&d.objects) } else { d.objects.as_slice().into() };
+    paint_strokes(p, rect, obj3d::strokes(&objects, cam).iter(), tint, alpha);
     paint_strokes(p, rect, d.strokes.iter(), tint, alpha);
 }
 
@@ -3666,16 +4314,98 @@ fn fit_in(rect:Rect,strokes:&[Stroke])->Option<(Pos2,f32)>{
     let off = rect.center() - Vec2::new((bb[0] + bb[2]) * 0.5 * s, (bb[1] + bb[3]) * 0.5 * s);
     Some((off,s))
 }
+/// Fog of the case: everything melts into it with the distance.
+fn fog_ui(ui: &mut Ui, c: &mut obj3d::Camera) {
+    let mut on = c.fog.is_some();
+    if ui.checkbox(&mut on, "🌫 Brouillard d’éloignement").on_hover_text("Plus un fond est loin, plus il se perd dans la brume. Le brouillard vaut pour toute la case.").changed() {
+        c.fog = on.then(crate::haze::Fog::default);
+    }
+    let Some(f) = &mut c.fog else { return };
+    ui.indent("fog", |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Couleur");
+            ui.color_edit_button_srgb(&mut f.color);
+        });
+        ui.add(egui::Slider::new(&mut f.strength, 0.0..=1.0).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)).text("Densité"));
+        let whole = |v: f64, _: std::ops::RangeInclusive<usize>| format!("{:.0}", v + 0.0);
+        if ui.add(egui::Slider::new(&mut f.from, -400.0..=2000.0).custom_formatter(whole).text("Commence à")).on_hover_text("Même mesure que l’éloignement des fonds X").changed() {
+            f.to = f.to.max(f.from + 50.0);
+        }
+        if ui.add(egui::Slider::new(&mut f.to, -350.0..=4000.0).custom_formatter(whole).text("Le plus épais à")).changed() {
+            f.from = f.from.min(f.to - 50.0);
+        }
+        ui.checkbox(&mut f.models, "Aussi sur les modèles");
+    });
+}
+/// Fog and sliding of one backdrop.
+fn plane_effects(ui: &mut Ui, p: &mut crate::stage::Plane, fog: bool) {
+    use crate::stage::Axis;
+    if fog {
+        let mut on = !p.clear;
+        ui.checkbox(&mut on, "Dans le brouillard");
+        p.clear = !on;
+    }
+    ui.collapsing("Défilement", |ui| {
+        let names = match p.axis {
+            Axis::X => ["Défile ↔", "Défile ↕"],
+            Axis::Y => ["Défile vers le lointain", "Défile ↕"],
+            _ => ["Défile ↔", "Défile vers le lointain"],
+        };
+        for (k, name) in names.into_iter().enumerate() {
+            ui.add(egui::Slider::new(&mut p.scroll[k], -800.0..=800.0).step_by(10.0).custom_formatter(|v, _| format!("{:.0}", v + 0.0)).text(name))
+                .on_hover_text("Vitesse par seconde. La peinture sort d’un côté et revient de l’autre, à la lecture et d’une image à l’autre.");
+        }
+        if p.scroll != [0.0; 2] {
+            ui.checkbox(&mut p.mirror, "Raccord en miroir")
+                .on_hover_text("La peinture revient retournée : les bords se rejoignent toujours. Décochez si votre dessin se raccorde déjà, ou s’il contient du texte.");
+            if ui.button("Arrêter le défilement").clicked() {
+                p.scroll = [0.0; 2];
+            }
+        }
+    });
+}
+/// Filled shapes waiting to be drawn: the many squares of a pattern go in a single batch.
+#[derive(Default)]
+struct Flats(Vec<(Vec<Pos2>,Color32)>,bool);
+impl Flats{
+    /// `hard`: cells side by side, with no soft edge that would show the joints.
+    fn push(&mut self,p:&Painter,pts:Vec<Pos2>,c:Color32,hard:bool){
+        if hard!=self.1{self.flush(p);self.1=hard;}
+        self.0.push((pts,c));
+    }
+    fn flush(&mut self,p:&Painter){
+        let list=std::mem::take(&mut self.0);
+        if list.is_empty(){return}
+        if list.len()<12&&!self.1{
+            for (pts,c) in list{p.add(egui::Shape::convex_polygon(pts,c,egui::Stroke::NONE));}
+            return
+        }
+        let mut mesh=egui::Mesh::default();
+        for (pts,c) in list{
+            let base=mesh.vertices.len() as u32;
+            let n=pts.len() as u32;
+            for q in pts{mesh.colored_vertex(q,c);}
+            for k in 2..n{mesh.add_triangle(base,base+k-1,base+k);}
+        }
+        p.add(egui::Shape::mesh(mesh));
+    }
+}
+/// A joint that is shown: those of a limb drawn once stand for both flanks.
+fn own_joint(once:[bool;2],i:usize)->bool{!(once[0]&&matches!(i,7..=9|18)||once[1]&&matches!(i,13..=15|20))}
 fn draw_fit(p:&Painter,off:Pos2,s:f32,strokes:&[Stroke]){
+    let mut flats=Flats::default();
     for st in strokes {
         let col = Color32::from_rgba_unmultiplied(st.color[0], st.color[1], st.color[2], st.color[3]);
         let pts: Vec<Pos2> = st.pts.iter().map(|q| off + Vec2::new(q[0] * s, q[1] * s)).collect();
+        if st.width<=0.{flats.push(p,pts,col,st.width<0.);continue}
+        flats.flush(p);
         if pts.len() == 1 {
             p.circle_filled(pts[0], (st.width * s * 0.5).max(0.5), col);
         } else {
             p.line(pts, egui::Stroke::new((st.width*s).clamp(0.65,80.), col));
         }
     }
+    flats.flush(p);
 }
 
 fn paint_strokes<'a>(
@@ -3686,6 +4416,7 @@ fn paint_strokes<'a>(
     alpha: f32,
 ) {
     let s = rect.width() / CANVAS_W;
+    let mut flats = Flats::default();
     for st in strokes {
         if st.pts.is_empty() {
             continue;
@@ -3697,6 +4428,11 @@ fn paint_strokes<'a>(
             .iter()
             .map(|q| Pos2::new(rect.min.x + q[0] * s, rect.min.y + q[1] * s))
             .collect();
+        if st.width <= 0.0 {
+            flats.push(p, pts, col, st.width < 0.0);
+            continue;
+        }
+        flats.flush(p);
         if pts.len() == 1 {
             p.circle_filled(pts[0], w * 0.5, col);
             continue;
@@ -3708,10 +4444,14 @@ fn paint_strokes<'a>(
             p.circle_filled(*pts.last().unwrap(), w * 0.5, col);
         }
     }
+    flats.flush(p);
 }
 
 fn thumb(ui: &mut Ui, size: Vec2, selected: bool, paint: impl FnOnce(&Painter, Rect)) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    thumb_with(ui, size, selected, Sense::click(), paint)
+}
+fn thumb_with(ui: &mut Ui, size: Vec2, selected: bool, sense: Sense, paint: impl FnOnce(&Painter, Rect)) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, Color32::WHITE);
     // Long scenes: only the thumbnails on screen are drawn.
@@ -3806,7 +4546,14 @@ fn angle_slider(ui: &mut Ui, v: &mut f32, label: &str) -> Response {
 
 #[derive(Clone)]
 struct Draft{
+    /// The model being made, and its name: going back can lead to another one.
+    doc:u32,
+    name:String,
+    side:Option<crate::solid::profile::FromSide>,
+    refs:refs::Pictures,
     paint:crate::paint::Paint,
+    /// The mouth, placed on the page of the main drawing.
+    mouth:Option<crate::mouth::Mouth>,
     frame:Option<[f32;3]>,
     views:[crate::sketch::Lines;2],
     anatomy:crate::anatomy::Anatomy,
@@ -3832,14 +4579,91 @@ mod paint_tests;
 #[cfg(test)]
 #[path="motion_tests.rs"]
 mod motion_tests;
+#[cfg(test)]
+#[path="stage_tests.rs"]
+mod stage_tests;
+#[cfg(test)]
+#[path="play_tests.rs"]
+mod play_tests;
+#[cfg(test)]
+#[path="haze_tests.rs"]
+mod haze_tests;
+#[cfg(test)]
+#[path="workshop_tests.rs"]
+mod workshop_tests;
+#[path="refs.rs"]
+mod refs;
+#[path="parts.rs"]
+mod parts;
+use parts::{APART,HOOK};
+#[path="mouth_ui.rs"]
+mod mouth_ui;
+use mouth_ui::MOUTH;
+#[cfg(test)]
+#[path="mouth_tests.rs"]
+mod mouth_tests;
+#[cfg(test)]
+#[path="parts_tests.rs"]
+mod parts_tests;
+#[path="cases.rs"]
+mod cases;
+#[cfg(test)]
+#[path="cases_tests.rs"]
+mod cases_tests;
+#[path="removal.rs"]
+mod removal;
+#[path="skeleton_ui.rs"]
+mod skeleton_ui;
+#[cfg(test)]
+#[path="skeleton_tests.rs"]
+mod skeleton_tests;
 const GALLERY:usize=3;
 const MODIFY:u8=3;
 const PUSH:u8=4;
 const PAINT:u8=5;
+/// Placing the picture lying under the drawing, and taking a pattern from it.
+const REF:u8=6;
+const CUT:u8=7;
 /// Camera without perspective, to paint on the drawings.
-const FLAT:obj3d::Camera=obj3d::Camera{focal_mm:4000.,horizon:270.,show_horizon:false};
+/// How far the camera of a case zooms, out and in.
+const CAM_ZOOM:[f32;2]=[0.25,8.];
+const FLAT:obj3d::Camera=obj3d::Camera{focal_mm:4000.,horizon:270.,..obj3d::Camera::PLAIN};
 struct SketchPad {
+    doc:u32,
+    /// The main drawing is the profile (and where each of its shapes goes).
+    side:Option<crate::solid::profile::FromSide>,
+    /// Limbs drawn only once on the profile (front, hind), for this state of the drawing.
+    once:(u64,[bool;2]),
+    /// Outlines of the other flank, on the page.
+    twins:crate::sketch::Lines,
+    /// The profile shows the wing at rest too, for the same state of the drawing.
+    fold:bool,
+    /// Wings folded.
+    folded:bool,
+    /// Joints of the parts being tried out, and the part on its sheet.
+    trial:Vec<obj3d::V3>,
+    part:usize,
+    pull:Option<parts::Pull>,
+    /// The body seen from above, behind the wing.
+    above:Option<(crate::sketch::Lines,f32)>,
+    /// Picture lying under each view, the ones already on disk, and the one being chosen.
+    refs:refs::Pictures,
+    stored:Option<(String,refs::Stored)>,
+    waiting:Option<refs::Waiting>,
+    full_again:bool,
+    cut:Option<[f32;2]>,
+    cut_end:[f32;2],
+    wheel_at:f64,
+    /// Pattern laid by the bucket instead of a colour.
+    motif:Option<u16>,
+    naming:Option<Naming>,
+    removal:removal::Removal,
     paint:crate::paint::Paint,
+    mouth:Option<crate::mouth::Mouth>,
+    /// The sound being tried out.
+    sound:u8,
+    desk:mouth_ui::Desk,
+    bench:skeleton_ui::Bench,
     /// Middle and scale of a sketch when its colours were laid.
     frame:Option<[f32;3]>,
     pen:u8,
@@ -3900,52 +4724,145 @@ impl SketchPad{
         Self{original_fullscreen,fullscreen:true,..Self::blank()}
     }
     fn blank()->Self{
-        Self{paint:Default::default(),frame:None,pen:0,pen_size:24.,tint:[240,140,40,255],empty:false,inside:true,both:false,live:None,ring:0.,flat_view:None,
+        Self{doc:0,side:None,once:(0,[false;2]),twins:vec![],fold:false,folded:false,trial:vec![],part:0,pull:None,above:None,refs:Default::default(),stored:None,waiting:None,full_again:false,cut:None,cut_end:[0.;2],wheel_at:-9.,motif:None,naming:None,removal:Default::default(),
+            paint:Default::default(),mouth:None,sound:0,desk:Default::default(),bench:Default::default(),frame:None,pen:0,pen_size:24.,tint:[240,140,40,255],empty:false,inside:true,both:false,live:None,ring:0.,flat_view:None,
             link:None,base:None,picked:None,grab:None,push_radius:28.,symmetric:true,together:true,bones:true,test_bone:None,test_bend:0.,
             anatomy:Default::default(),tool:0,tube_radius:6.,moving:None,test_turn:0.,test_nod:0.,name:String::new(),brush:0,wire:false,views:Default::default(),undo:vec![],redo:vec![],tab:0,angle:-0.68,pitch:0.,
             depth:1.,zones:[0.;3],guide:true,strength:1.,roundness:0.65,editing:None,preview:None,
             message:String::new(),original_fullscreen:false,fullscreen:false}
     }
     fn draft(&self)->Draft{
-        Draft{paint:self.paint.clone(),frame:self.frame,views:self.views.clone(),anatomy:self.anatomy.clone(),link:self.link.clone(),base:self.base.clone(),editing:self.editing}
+        Draft{doc:self.doc,name:self.name.clone(),side:self.side.clone(),refs:self.refs.clone(),paint:self.paint.clone(),mouth:self.mouth.clone(),frame:self.frame,views:self.views.clone(),anatomy:self.anatomy.clone(),link:self.link.clone(),base:self.base.clone(),editing:self.editing}
     }
     fn restore(&mut self,d:Draft){
-        self.paint=d.paint;self.frame=d.frame;self.live=None;
+        if d.doc!=self.doc{self.doc=d.doc;self.name=d.name;self.waiting=None;}
+        let seen=self.refs.each_ref().map(|r|r.as_ref().map(|r|r.opacity));
+        self.refs=d.refs;self.side=d.side;
+        for (r,o) in self.refs.iter_mut().zip(seen){if let (Some(r),Some(o))=(r,o){r.opacity=o;}}
+        self.motif=None;self.cut=None;
+        self.paint=d.paint;self.mouth=d.mouth;self.frame=d.frame;self.live=None;
         self.views=d.views;self.anatomy=d.anatomy;self.link=d.link;self.base=d.base;self.editing=d.editing;
-        self.picked=None;self.grab=None;self.message.clear();
+        self.picked=None;self.grab=None;self.pull=None;self.message.clear();
+        if self.piece().is_none(){self.part=0;if self.tab==APART||self.tool==HOOK{self.tab=0;self.tool=0;}}
+    }
+    /// The main drawing shows the model from its side.
+    fn sideways(&self)->bool{self.link.as_ref().map_or(self.side.is_some(),|l|l.sideways)}
+    /// Tool in hand when none is chosen.
+    fn rest(&self)->u8{if self.link.is_some()||self.tab==2{MODIFY}else{0}}
+    fn skeleton(&self,kind:usize)->crate::anatomy::Anatomy{
+        use crate::anatomy::Anatomy;
+        if kind==0{Default::default()}
+        else if kind==crate::anatomy::INSECT{self.insect()}
+        else if kind==crate::anatomy::OWN{
+            // Kept as it is, whatever the view it was made for.
+            let mut a=self.anatomy.clone();
+            if self.side.is_none(){for b in &mut a.bones{b.both=false;}}
+            a
+        }
+        else if self.side.is_some(){Anatomy::profile(kind)}else{Anatomy::preset(kind)}
+    }
+    /// Limbs that the profile shows once stand for both sides: no joint of their own.
+    fn once(&mut self)->[bool;2]{
+        use std::hash::{Hash,Hasher};
+        let Some(side)=&self.side else{return [false;2]};
+        let mut h=std::collections::hash_map::DefaultHasher::new();
+        (&side.places,side.pieces.iter().filter(|p|p.kind==crate::solid::pieces::WING).count(),self.anatomy.kind).hash(&mut h);
+        for p in self.views[0].iter().flat_map(|l|l.iter().chain([&[-1.;2]])).chain(&self.anatomy.points){p.map(f32::to_bits).hash(&mut h);}
+        let key=h.finish();
+        if self.once.0!=key{
+            let o=crate::sketch::fit(&self.views[0]).map(|mut o|{o.side=self.side.clone();o.anatomy=self.anatomy.normalized(&self.views[0]);o});
+            self.once=(key,o.as_ref().map_or([true;2],crate::solid::profile::once));
+            let [l,t,r,b]=crate::sketch::bounds(&self.views[0]);
+            let (x,y,k)=((l+r)*0.5,(t+b)*0.5,(b-t)/7.65);
+            self.fold=o.as_ref().is_some_and(crate::solid::profile::folds);
+            self.twins=o.map_or(vec![],|o|crate::solid::profile::twins(&o,[-12./k,4./k]));
+            for p in self.twins.iter_mut().flatten(){*p=[x+p[0]*k,y-p[1]*k];}
+        }
+        self.once.1
+    }
+    /// Chooses whether the main drawing is the face or the profile.
+    fn set_side(&mut self,on:bool){
+        if self.link.is_some()||on==self.side.is_some(){return}
+        self.checkpoint();
+        // A drawing already made for the other view becomes the main one.
+        if !self.views[1].is_empty(){self.views.swap(0,1);self.refs.swap(0,1);self.tab=1-self.tab.min(1);}
+        let painted=!self.paint.is_empty();
+        let parted=self.piece().is_some();
+        let spoke=self.mouth.take().is_some();
+        self.side=on.then(Default::default);
+        self.paint.wash();self.both=on;
+        let kind=if on||self.anatomy.kind!=2{self.anatomy.kind}else{0};
+        self.anatomy=self.skeleton(kind);
+        self.picked=None;self.preview=None;self.test_bone=None;
+        if painted{self.message="Les couleurs suivaient l’autre vue : elles ont été retirées. « Annuler » les rend.".into();}
+        if spoke{self.message="La bouche était placée sur l’autre vue : elle a été retirée. « Annuler » la rend.".into();}
+        if parted{self.message="Les parties étaient accrochées au profil : elles ont été retirées. « Annuler » les rend.".into();}
+    }
+    /// Another model from here on.
+    fn renew(&mut self){
+        self.doc=self.undo.iter().chain(&self.redo).map(|d|d.doc).fold(self.doc,u32::max)+1;
+        self.refs=Default::default();self.stored=None;self.waiting=None;self.motif=None;self.cut=None;
+    }
+    /// The model with the settings of its volume.
+    fn finished(&mut self)->Result<Object3D,String>{
+        let mut o=self.object()?;
+        o.stretch[2]=self.depth;o.roundness=self.roundness;o.profile_strength=Some(self.strength);
+        o.depth_zones=self.zones;o.brush=self.brush;o.model_name=self.name.trim().to_owned();
+        Ok(o)
+    }
+    /// Keeps the model and its pictures among the person's objects.
+    fn save(&mut self){
+        let done=self.finished().and_then(|o|{
+            let said=crate::library::save_reference(&o,&self.name)?;
+            let name=self.name.trim().to_owned();
+            self.store_images(&name)?;
+            Ok(said)
+        });
+        self.message=done.unwrap_or_else(|e|e);
+    }
+    /// A sample becomes an object of the person's own, under the name they chose.
+    fn create(&mut self,what:Sample,name:&str){
+        match what{
+            Sample::Model(t)=>if !self.open(&Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[40,43,56,255]),None){return},
+            Sample::Sheet(k)=>self.start_sheet(k),
+        }
+        self.name=name.trim().to_owned();
+        self.save();
+        self.undo.clear();self.redo.clear();
     }
     /// Starts from a sheet drawn by hand (an example or an empty page).
-    fn start(&mut self,views:[crate::sketch::Lines;2],kind:usize){
-        self.checkpoint();
-        self.paint.clear();self.frame=None;self.both=false;
+    fn start(&mut self,views:[crate::sketch::Lines;2],kind:usize,side:bool){
+        self.checkpoint();self.renew();
+        self.side=side.then(Default::default);
+        self.paint.clear();self.mouth=None;self.sound=0;self.frame=None;self.both=side;
         self.views=views;
-        self.anatomy=if kind==0{Default::default()}else{crate::anatomy::Anatomy::preset(kind)};
+        self.anatomy=self.skeleton(kind);
         self.link=None;self.base=None;self.editing=None;self.picked=None;self.preview=None;
-        self.name.clear();self.reset_volume();
+        self.name.clear();self.reset_volume();self.folded=false;
         self.tool=0;self.tab=0;
     }
     fn reset_volume(&mut self){
-        self.strength=1.;self.depth=1.;self.zones=[0.;3];self.roundness=0.65;self.test_turn=0.;self.test_nod=0.;self.test_bend=0.;self.test_bone=None;
+        self.strength=1.;self.depth=1.;self.zones=[0.;3];self.roundness=0.65;self.test_turn=0.;self.test_nod=0.;self.test_bend=0.;self.test_bone=None;self.trial.clear();
     }
     /// Opens any object as drawings: a sketch as it was drawn, a model of the library
     /// as one outline per piece.
     fn open(&mut self,o:&Object3D,editing:Option<usize>)->bool{
+        let place=page_of(o);
         let (views,link)=if let Some(link)=&o.link{
             ([o.ink.iter().map(|l|l.iter().map(|p|link.sheet(0,*p)).collect()).collect(),o.profile.clone()],Some(link.clone()))
         }else if !o.ink.is_empty(){
             let mut lines=o.ink.clone();
-            let [l,t,r,b]=crate::sketch::bounds(&lines);
-            let scale=(270./(r-l)).min(290./(b-t));
-            for p in lines.iter_mut().flatten(){*p=[150.+p[0]*scale,160.-p[1]*scale];}
+            for p in lines.iter_mut().flatten(){*p=[place[0]+p[0]*place[2],place[1]-p[1]*place[2]];}
             ([lines,o.profile.clone()],None)
         }else if let Some((views,link))=crate::transfer::draw(o){(views,Some(link))}
         else{self.message="Ce modèle n’a pas de volume à dessiner.".into();return false};
-        self.checkpoint();
+        self.checkpoint();self.renew();
+        self.side=if link.is_none()&&o.sideways(){Some(o.side.clone().unwrap_or_default())}else{None};
         self.anatomy=o.anatomy.clone();
+        self.folded=o.folded;
         if link.is_none(){
-            let [l,t,r,b]=crate::sketch::bounds(&o.ink);
-            let scale=(270./(r-l)).min(290./(b-t));
-            for p in &mut self.anatomy.points{*p=[150.+p[0]*scale,160.-p[1]*scale];}
+            for p in self.side.iter_mut().flat_map(|s|&mut s.pieces){*p=p.to_page(place);}
+            for p in &mut self.anatomy.points{*p=[place[0]+p[0]*place[2],place[1]-p[1]*place[2]];}
         }
         self.reset_volume();
         self.depth=o.stretch[2];
@@ -3963,13 +4880,15 @@ impl SketchPad{
         });
         self.paint=o.paint.clone();
         if let (true,Some(l))=(o.ink.is_empty(),&link){self.paint=crate::transfer::marks_as_paint(o,l);}
-        self.both=link.as_ref().is_some_and(|l|l.sideways);
+        self.both=link.as_ref().map_or(self.side.is_some(),|l|l.sideways);
         self.views=views;self.link=link;self.editing=editing;
         self.frame=None;
         if self.link.is_none(){
             let [l,t,r,b]=crate::sketch::bounds(&self.views[0]);
             self.frame=Some([(l+r)*0.5,(t+b)*0.5,(b-t)/7.65]);
         }
+        let at=self.link.as_ref().map(|l|{let c=l.sheet(0,[0.,0.]);[c[0],c[1],l.scale]}).or(self.frame);
+        self.mouth=o.mouth.as_ref().zip(at).map(|(m,at)|m.to_page(at));self.sound=0;
         self.picked=None;self.preview=None;self.tab=0;self.tool=MODIFY;
         true
     }
@@ -4019,24 +4938,12 @@ impl SketchPad{
     }
     /// Bone turned by the head test.
     fn head(&self)->Option<usize>{
-        if self.link.is_some(){self.model()?.bone_index("Tête")}else{Some(3)}
+        if self.link.is_some(){self.model()?.bone_index("Tête")}
+        else if self.anatomy.free(){self.anatomy.skull().map(crate::anatomy::slot)}else{Some(3)}
     }
     /// Closest shape under a point: its outline first, then the smallest shape around it.
     fn shape_at(&self,p:[f32;2],reach:f32)->Option<usize>{
-        use crate::solid::{bbox,contains,dist};
-        let lines=&self.views[self.tab];
-        let hidden=|i:usize|self.tab==0&&self.link.as_ref().is_some_and(|l|l.piece_of(0,i).is_some_and(|k|l.pieces[k].far));
-        let away=|l:&Vec<[f32;2]>|l.windows(2).map(|w|{
-            let d=[w[1][0]-w[0][0],w[1][1]-w[0][1]];
-            let f=(((p[0]-w[0][0])*d[0]+(p[1]-w[0][1])*d[1])/(d[0]*d[0]+d[1]*d[1]).max(1e-6)).clamp(0.,1.);
-            dist(p,[w[0][0]+d[0]*f,w[0][1]+d[1]*f])
-        }).fold(f32::MAX,f32::min);
-        let near=lines.iter().enumerate().filter(|(i,_)|!hidden(*i)).map(|(i,l)|(i,away(l))).min_by(|a,b|a.1.total_cmp(&b.1)).filter(|v|v.1<reach);
-        near.map(|v|v.0).or_else(||{
-            let area=|l:&Vec<[f32;2]>|{let b=bbox(l);(b[2]-b[0])*(b[3]-b[1])};
-            lines.iter().enumerate().filter(|(i,l)|l.len()>3&&!hidden(*i)&&contains(l,p))
-                .min_by(|a,b|area(a.1).total_cmp(&area(b.1))).map(|v|v.0)
-        })
+        closest(&self.views[self.tab],&|i:usize|self.tab==0&&self.link.as_ref().is_some_and(|l|l.piece_of(0,i).is_some_and(|k|l.pieces[k].far)),p,reach)
     }
     /// Applies a change to a shape, its twin and what hangs from it. `vertical` is the
     /// same change of height (y → a·y+b), carried over to the other view.
@@ -4089,6 +4996,12 @@ impl SketchPad{
                 d.p[h]=q[0];d.p[1]=q[1];
             });
         }
+        if view==0{
+            for (m,mirrored) in &moved{
+                let mirrored=*mirrored;
+                self.follow_mouth(m,&|q|if mirrored{flip(f(flip(q,mirror)),mirror)}else{f(q)});
+            }
+        }
         // Eyes, mouth, buttons... follow the shape they are drawn on.
         let size=|l:&[[f32;2]]|{let b=crate::solid::bbox(l);(b[2]-b[0]).max(b[3]-b[1])};
         for i in 0..self.views[view].len(){
@@ -4115,6 +5028,7 @@ impl SketchPad{
             if let Some((k,_))=piece{self.paint.drop_piece(k);}
             if let Some(i)=if self.tab==0{Some(i)}else{piece.and_then(|p|p.1)}{self.paint.drop_line(i);}
             crate::transfer::take_out(&mut self.views,&mut self.link,self.tab,i);
+            if let (0,Some(s))=(self.tab,&mut self.side){s.drop_line(i);}
         }
         if self.link.is_none(){self.base=None;}
     }
@@ -4153,7 +5067,7 @@ impl SketchPad{
     fn drag_to(&mut self,p:[f32;2]){
         let Some(g)=self.grab.take() else{return};
         self.views=g.start.views.clone();self.link=g.start.link.clone();
-        self.paint=g.start.paint.clone();self.frame=g.start.frame;
+        self.paint=g.start.paint.clone();self.frame=g.start.frame;self.mouth=g.start.mouth.clone();
         let d=[p[0]-g.from[0],p[1]-g.from[1]];
         if g.push{
             let (c,r)=(g.from,self.push_radius);
@@ -4193,16 +5107,18 @@ impl SketchPad{
             o.joints.fill([0.;3]);
             if crate::solid::build(&o).is_none(){return Err("Il ne reste aucune forme à mettre en volume.".into())}
             o.paint=self.paint.clone();
+            o.mouth=self.mouth_for();o.say=0;
+            if o.mouth.is_some(){o.face.mouth_open=0.;}
             return Ok(o)
         }
         let Some(mut o)=crate::sketch::fit(&self.views[0]) else {
-            return Err("Complétez la vue de face avant de calculer le volume.".into())
+            return Err(if self.side.is_some(){"Complétez le profil avant de calculer le volume."}else{"Complétez la vue de face avant de calculer le volume."}.into())
         };
         let side=&self.views[1];
         if !side.is_empty(){
             let [l,t,r,b]=crate::sketch::bounds(side);
             if b-t<12. || r-l<3. || r-l>4.*(b-t) {
-                return Err("Tracez le contour complet du profil ou effacez cette vue.".into())
+                return Err(if self.side.is_some(){"Tracez le contour complet de la face ou effacez cette vue."}else{"Tracez le contour complet du profil ou effacez cette vue."}.into())
             }
         }
         o.anatomy=self.anatomy.normalized(&self.views[0]);
@@ -4210,21 +5126,30 @@ impl SketchPad{
         // A sketch is measured from its own bounds: colours stay put when these change.
         let [l,t,r,b]=crate::sketch::bounds(&self.views[0]);
         let now=[(l+r)*0.5,(t+b)*0.5,(b-t)/7.65];
-        if let Some(old)=self.frame.filter(|f|*f!=now&&!self.paint.is_empty()){
+        if let Some(old)=self.frame.filter(|f|*f!=now&&!self.paint.is_blank()){
             let k=old[2]/now[2];
             self.paint.each(|d|d.p=[(old[0]+d.p[0]*old[2]-now[0])/now[2],(now[1]-old[1]+d.p[1]*old[2])/now[2],d.p[2]*k]);
             for s in &mut self.paint.strokes{s.size*=k;s.from*=k;s.total*=k;}
+            for t in &mut self.paint.textures{t.moved(k,|p|[(old[0]+p[0]*old[2]-now[0])/now[2],(now[1]-old[1]+p[1]*old[2])/now[2]]);}
         }
         self.frame=Some(now);
+        o.sheet=Some(now);
         o.paint=self.paint.clone();
+        if self.side.is_some(){
+            o.side=self.side.clone();
+            for p in o.side.iter_mut().flat_map(|s|&mut s.pieces){*p=p.to_model(now);}
+            o.folded=self.folded;
+            crate::solid::profile::mirror_skeleton(&mut o);
+        }
+        o.mouth=self.mouth_for();
+        // As it was drawn: colours are laid on the drawing.
+        o.face.mouth_open=o.mouth.as_ref().map_or(0.,|m|m.still());
         Ok(o)
     }
     fn generate(&mut self){
         let mut o=match self.object(){Ok(o)=>o,Err(m)=>{self.message=m;return}};
-        if let Some(link)=&self.link{
-            if self.preview.is_none(){self.angle=if link.sideways{0.5}else{-0.68};self.pitch=0.;}
-            self.picked=None;
-        }
+        if self.preview.is_none(){self.angle=if self.sideways(){0.5}else{-0.68};self.pitch=0.;}
+        self.picked=None;
         if let Some(old)=&self.preview{o.rot=old.rot;}
         self.preview=Some(o);
         self.tab=2;
@@ -4235,17 +5160,22 @@ impl SketchPad{
     fn flat(&mut self)->Option<(Object3D,[f32;4])>{
         const S:f32=120.;
         let mut o=self.object().ok()?;
-        let sideways=o.link.as_ref().is_some_and(|l|l.sideways);
+        // Open wings and other parts would hide the body.
+        o.folded=true;
+        if let Some(s)=&mut o.side{s.pieces.retain(|p|p.kind==crate::solid::pieces::WING);}
+        let sideways=self.sideways();
         o.pos=[480.,270.];o.depth=0.;o.size=S;o.stretch=[1.;3];
         let quarter=std::f32::consts::FRAC_PI_2;
         o.rot=[if self.tab==0{0.}else if sideways{quarter}else{-quarter},0.,0.];
         let (tab,frame)=(self.tab,self.frame);
         let side=crate::solid::side_frame(&self.views[1]);
+        // Seen from the nose, the near flank is on the left; on a profile, the front is on the right.
+        let turn=if sideways{1.}else{-1.};
         let page=|h:f32,y:f32|->Option<[f32;2]>{
             if let Some(l)=&o.link{return Some(l.sheet(tab,[h,y]))}
             let f=frame?;
             Some(if tab==0{[f[0]+h*f[2],f[1]-y*f[2]]}
-                else if let Some((spine,mid,k))=side{[spine-h/k,mid-y/k]}else{[150.-h*f[2],f[1]-y*f[2]]})
+                else if let Some((spine,mid,k))=side{[spine+turn*h/k,mid-y/k]}else{[150.+turn*h*f[2],f[1]-y*f[2]]})
         };
         let (c,d)=(page(0.,0.)?,page(1.,1.)?);
         // Which way the horizontal axis of the drawing goes on the flat sheet.
@@ -4304,7 +5234,7 @@ impl SketchPad{
     fn across(&self,view:&crate::paint::View,h:&crate::paint::Hit)->Option<([f32;3],usize)>{
         if !self.both{return None}
         let mut p=h.p;
-        let k=if self.link.as_ref().is_some_and(|l|l.sideways){2}else{0};
+        let k=if self.sideways(){2}else{0};
         p[k]=-p[k];
         let piece=view.mesh.piece(h.part);
         let part=match self.link.as_ref().and_then(|l|l.pieces.get(piece as usize)){
@@ -4352,7 +5282,7 @@ impl SketchPad{
         let Some(h)=view.hit(q) else{return};
         let m=&view.mesh;
         let mut list:Vec<(u32,Option<u32>)>=vec![];
-        let detail=m.detail(&h);
+        let detail=m.detail(&h).filter(|_|m.piece(h.part)<crate::solid::pieces::PART);
         let mut add=|part:usize,line:Option<u32>|{
             if line.is_some(){list.push((m.piece(part),line));}
             else{list.extend(m.pieces_with(part).into_iter().map(|p|(p,None)));}
@@ -4363,9 +5293,10 @@ impl SketchPad{
             else if let Some(l)=m.detail_at(p){add(part,Some(l));}
         }
         let old=self.draft();
-        let color=(!self.empty).then_some(self.tint);
+        let motif=self.motif.filter(|&m|(m as usize)<self.paint.textures.len());
+        let color=(!self.empty).then(||motif.map_or(self.tint,|m|self.paint.textures[m as usize].mean()));
         let mut changed=false;
-        for (piece,line) in list{changed|=self.paint.fill(piece,line,color);}
+        for (piece,line) in list{changed|=self.paint.fill(piece,line,color,motif);}
         if changed{self.before_paint(old);}
     }
     /// A few strokes of every brush across the model (used by the checks).
@@ -4407,6 +5338,41 @@ impl SketchPad{
             if !self.message.is_empty(){self.tab=0;self.preview=None;self.message.clear();}
         }
     }
+    /// The skeleton of a sketch; a limb drawn once has only its near joints.
+    fn draw_anatomy(&mut self,painter:&Painter,pos:&dyn Fn([f32;2])->Pos2){
+        use crate::anatomy::{END,LINKS};
+        if !self.anatomy.active()||self.tab!=0||!self.bones&&self.tool!=2{return}
+        if self.anatomy.free(){return self.draw_bones(painter,pos)}
+        let once=self.once();
+        let own_joint=|once:[bool;2],i:usize|own_joint(once,i)&&!self.spare_joint(i);
+        let guide=if self.tool==2||self.views[0].is_empty(){Color32::from_rgb(79,142,201)}else{Color32::from_rgb(125,172,216)};
+        for (a,b) in END.into_iter().enumerate().chain(LINKS).filter(|l|own_joint(once,l.0)&&own_joint(once,l.1)){
+            painter.line_segment([pos(self.anatomy.points[a]),pos(self.anatomy.points[b])],egui::Stroke::new(1.7,guide));
+        }
+        let r=if self.tool==2{6.}else{4.};
+        for (i,&q) in self.anatomy.points.iter().enumerate().filter(|v|own_joint(once,v.0)){
+            painter.circle_filled(pos(q),r,Color32::WHITE);
+            painter.circle_stroke(pos(q),r,egui::Stroke::new(2.,if i==3||i==16{ACCENT}else{guide}));
+        }
+    }
+    /// The other flank, in grey: what the profile will add by itself.
+    fn draw_twins(&mut self,painter:&Painter,pos:&dyn Fn([f32;2])->Pos2){
+        if self.tab!=0||self.side.is_none(){return}
+        self.once();
+        for l in &self.twins{painter.line(l.iter().copied().map(pos).collect(),egui::Stroke::new(1.8,Color32::from_gray(178)));}
+    }
+    /// What to do next, written on the sheet.
+    fn hint(&self,painter:&Painter,at:Pos2){
+        let kind=self.anatomy.kind;
+        let text=if self.link.is_some()||self.tab!=0{return}
+            else if self.tool==PAINT&&self.views[0].is_empty(){"Les brosses colorient une forme déjà dessinée.\nDessinez d’abord l’animal ou le personnage avec « Contour » ou « Tube »."}
+            else if self.side.is_none()||self.tool==2||self.tool==PAINT{return}
+            else if self.views[0].is_empty()&&kind==2{"Dessinez autour du squelette, nez à droite : avec « Contour », le corps et la tête,\npuis avec « Tube », une patte avant et une patte arrière, en suivant les traits bleus.\nLes deux autres pattes et l’autre œil se font tout seuls."}
+            else if self.views[0].is_empty(){"Dessinez le profil, nez à droite. Un membre, une oreille ou un œil se dessine une seule fois."}
+            else if !self.twins.is_empty(){"En gris : l’autre flanc, ajouté par symétrie."}
+            else{return};
+        painter.text(at,Align2::LEFT_TOP,text,egui::FontId::proportional(15.),TEXT_SOFT);
+    }
     fn draw(&mut self,ui:&mut Ui){
         let size=ui.available_size();
         let (r,resp)=ui.allocate_exact_size(size,if self.tool>=MODIFY{Sense::click_and_drag()}else{Sense::drag()});
@@ -4415,6 +5381,14 @@ impl SketchPad{
         let s=(r.height()-20.)/320.;
         let origin=r.center()-Vec2::new(150.,160.)*s;
         let pos=|p:[f32;2]|origin+Vec2::new(p[0],p[1])*s;
+        self.receive_image(ui.ctx());
+        if let Some(i)=&self.refs[self.tab]{i.show(&painter,&pos,if self.tool==CUT{1.}else{i.opacity});}
+        if matches!(self.tool,REF|CUT){
+            for line in &self.views[self.tab]{painter.line(line.iter().copied().map(pos).collect(),egui::Stroke::new(1.4,Color32::from_gray(if self.tool==CUT{190}else{90})));}
+            self.image_input(ui,&resp,&painter,origin,s);
+            resp.on_hover_cursor(if self.tool==CUT{egui::CursorIcon::Crosshair}else{egui::CursorIcon::Move});
+            return
+        }
         if self.guide{
             let blue=Color32::from_rgb(201,219,231);
             for y in [10.,60.,110.,160.,210.,260.,310.]{
@@ -4428,6 +5402,8 @@ impl SketchPad{
                 }
             }
         }
+        self.draw_twins(&painter,&pos);
+        if self.tab==0&&self.tool!=PAINT&&self.paint.is_empty(){self.draw_mouth(&painter,&pos);}
         // Colours, under every line.
         let painting=self.tool==PAINT;
         if painting||!self.paint.is_empty(){
@@ -4440,12 +5416,13 @@ impl SketchPad{
                     let to=|p:Pos2|{let q=(p-origin)/s;[(q.x-bx)/ax,(q.y-by)/ay]};
                     self.brush_input(ui,&resp,&view,&to,ax.abs()*s);
                 }
-                let mut colours=view.render(&self.paint);
+                let mut colours=view.render_at(&self.paint,320.);
                 for st in &mut colours{
                     st.width*=ax.abs();
                     for p in &mut st.pts{*p=[p[0]*ax+bx,p[1]*ay+by];}
                 }
                 draw_fit(&painter,origin,s,&colours);
+                if self.tab==0{self.draw_mouth(&painter,&pos);}
             }else if painting&&resp.is_pointer_button_down_on(){
                 self.message=self.object().err().unwrap_or_else(||"Fermez d’abord le contour pour pouvoir le peindre.".into());
             }
@@ -4466,15 +5443,24 @@ impl SketchPad{
                     draw_fit(&painter,origin,s,&lines);
                 }
             }
+            self.draw_anatomy(&painter,&pos);
+            self.draw_skeleton(&painter,&pos,None);
+            self.hint(&painter,r.left_top()+Vec2::new(18.,14.));
             self.brush_ring(ui,&resp);
             resp.on_hover_cursor(egui::CursorIcon::Crosshair);
             return
         }
-        if self.anatomy.active() && self.tab==0 {
-            use crate::anatomy::{END,LINKS};
+        self.hint(&painter,r.left_top()+Vec2::new(18.,14.));
+        if self.tab==0{self.draw_hooks(&painter,&pos);}
+        if self.anatomy.free()&&self.tab==0{
+            if self.tool==2{self.bones_input(ui,&resp,&|p|{let q=(r.clamp(p)-origin)/s;[q.x,q.y]},s);}
+            if self.tool!=2{self.draw_anatomy(&painter,&pos);}
+        }else if self.anatomy.active() && self.tab==0 {
+            let once=self.once();
+            let own_joint=|once:[bool;2],i:usize|own_joint(once,i)&&!self.spare_joint(i);
             if self.tool==2 && resp.drag_started(){
                 self.moving=ui.input(|i|i.pointer.press_origin()).and_then(|p|
-                    self.anatomy.points.iter().enumerate()
+                    self.anatomy.points.iter().enumerate().filter(|v|own_joint(once,v.0))
                         .map(|(i,&q)|(i,p.distance(pos(q))))
                         .filter(|v|v.1<24.).min_by(|a,b|a.1.total_cmp(&b.1)).map(|v|v.0));
                 if self.moving.is_some(){self.checkpoint();}
@@ -4485,15 +5471,7 @@ impl SketchPad{
                     self.anatomy.points[i]=[v.x,v.y];
                 }
             }
-            let guide=Color32::from_rgb(79,142,201);
-            for (a,b) in END.into_iter().enumerate().chain(LINKS){
-                painter.line_segment([pos(self.anatomy.points[a]),pos(self.anatomy.points[b])],egui::Stroke::new(1.7,guide));
-            }
-            for (i,&q) in self.anatomy.points.iter().enumerate(){
-                let c=if i==3||i==16{ACCENT}else{guide};
-                painter.circle_filled(pos(q),if self.tool==2{6.}else{4.},Color32::WHITE);
-                painter.circle_stroke(pos(q),if self.tool==2{6.}else{4.},egui::Stroke::new(2.,c));
-            }
+            self.draw_anatomy(&painter,&pos);
         }
         if self.link.is_some()&&self.tool==2{
             let sheet=|p:Pos2|{let q=(r.clamp(p)-origin)/s;[q.x,q.y]};
@@ -4512,6 +5490,13 @@ impl SketchPad{
                 painter.text(r.left_top()+Vec2::new(18.,16.),Align2::LEFT_TOP,name,egui::FontId::proportional(16.),TEXT_SOFT);
             }
             resp.on_hover_cursor(if hover.is_some(){egui::CursorIcon::Grab}else{egui::CursorIcon::Default});
+            return
+        }
+        if self.tool==HOOK{
+            self.hook_input(ui,&resp,&|p|{let q=(p-origin)/s;[q.x,q.y]});
+            for line in &self.views[0]{painter.line(line.iter().copied().map(pos).collect(),egui::Stroke::new(1.8,Color32::from_gray(120)));}
+            self.draw_hooks(&painter,&pos);
+            resp.on_hover_cursor(if self.pull.is_some(){egui::CursorIcon::Grabbing}else{egui::CursorIcon::Grab});
             return
         }
         if self.tool>=MODIFY{
@@ -4571,6 +5556,12 @@ impl SketchPad{
             painter.line(line.iter().copied().map(pos).collect(),egui::Stroke::new(width,Color32::from_rgb(39,44,55)));
         }
         self.draw_skeleton(&painter,&pos,None);
+        // Being changed, the bones are over the drawing.
+        if self.tool==2&&self.anatomy.free(){
+            self.draw_anatomy(&painter,&pos);
+            resp.on_hover_cursor(if self.bench.grow{egui::CursorIcon::Crosshair}else{egui::CursorIcon::Grab});
+            return
+        }
         resp.on_hover_cursor(egui::CursorIcon::Crosshair);
     }
     fn show_volume(&mut self,ui:&mut Ui){
@@ -4588,23 +5579,32 @@ impl SketchPad{
             o.profile_strength=Some(self.strength);
             o.depth_zones=self.zones;
             o.joints.fill([0.;3]);
-            if let Some(h)=joint{o.set_joint(h,[self.test_turn,self.test_nod,self.test_bend]);}
+            o.folded=self.folded;
+            use crate::solid::pieces;
+            for (i,j) in self.trial.iter().enumerate().filter(|v|*v.1!=[0.;3]){o.set_joint(i,*j);}
+            let test=[self.test_turn,self.test_nod,self.test_bend];
+            // The wings of a bird are on its arms: the other sliders hold them already.
+            if let Some(h)=joint.filter(|h|test!=[0.;3]||!pieces::WINGS.contains(h)){o.set_joint(h,test);}
             o.brush=self.brush;
             o.model_name=self.name.trim().to_owned();
             let cam=obj3d::Camera::default();
             // Same pen on screen whatever the size of the model.
             let mut shown=o.clone();
             if let Some(l)=&o.link{shown.width=o.width*o.size/l.scale*0.34;}
+            // The jaw is painted as it was drawn.
+            let sound=if painting&&shown.mouth.as_ref().is_some_and(|m|m.jaw){0}else{self.sound};
+            if shown.mouth.is_some()||sound>0{crate::mouth::say(&mut shown,sound);}
+            if painting&&shown.link.is_none()&&shown.mouth.as_ref().is_some_and(|m|m.jaw){shown.face.mouth_open=shown.mouth.as_ref().map_or(0.,|m|m.still());}
             // Lines and colours apart: only the colours change while painting.
             shown.paint.clear();
             let lines=if self.wire{crate::ink::render_view(&shown,&cam,true)}else{obj3d::strokes(std::slice::from_ref(&shown),&cam).to_vec()};
-            let bones=if self.bones&&!painting{shown.skeleton_lines(&cam)}else{vec![]};
+            let bones=if self.bones{shown.skeleton_lines(&cam)}else{vec![]};
             let width=shown.width;
             if let Some((off,s))=fit_in(r.shrink(30.),&lines){
                 if painting||!self.paint.is_empty(){
                     if let Some(view)=crate::paint::view(&shown,&cam){
                         if painting{self.brush_input(ui,&resp,&view,&|p|{let q=(p-off)/s;[q.x,q.y]},s);}
-                        draw_fit(&ui.painter_at(r),off,s,&view.render(&self.paint));
+                        draw_fit(&ui.painter_at(r),off,s,&view.render_at(&crate::mouth::colours(&shown,&self.paint),320.));
                     }
                 }
                 let painter=ui.painter_at(r);
@@ -4618,6 +5618,37 @@ impl SketchPad{
         }
         resp.on_hover_cursor(if painting{egui::CursorIcon::Crosshair}else{egui::CursorIcon::Grab});
     }
+}
+
+/// Where a sketch goes on the page of the workshop (middle and scale): where it was drawn,
+/// or else in the middle, as large as the page allows with its skeleton.
+fn page_of(o:&Object3D)->[f32;3]{
+    let mut b=crate::sketch::bounds(&o.ink);
+    let hooks:Vec<[f32;2]>=o.side.iter().flat_map(|s|s.pieces.iter().map(|p|p.hook)).collect();
+    let bones:&[[f32;2]]=if o.anatomy.active(){&o.anatomy.points}else{&[]};
+    for p in bones.iter().chain(&hooks).filter(|p|p.iter().all(|v|v.is_finite())){b=[b[0].min(p[0]),b[1].min(p[1]),b[2].max(p[0]),b[3].max(p[1])];}
+    if let Some([x,y,k])=o.sheet.filter(|s|s.iter().all(|v|v.is_finite())&&s[2]>0.){
+        // The narrowest window shows this much of the page.
+        if x+b[0]*k> -60.&&x+b[2]*k<360.&&y-b[3]*k> -4.&&y-b[1]*k<324.{return [x,y,k]}
+    }
+    let k=(270./(b[2]-b[0]).max(0.01)).min(290./(b[3]-b[1]).max(0.01));
+    [150.-(b[0]+b[2])*0.5*k,160.+(b[1]+b[3])*0.5*k,k]
+}
+
+/// Closest line to a point, or else the smallest closed one around it.
+fn closest(lines:&crate::sketch::Lines,hidden:&dyn Fn(usize)->bool,p:[f32;2],reach:f32)->Option<usize>{
+    use crate::solid::{bbox,contains,dist};
+    let away=|l:&Vec<[f32;2]>|l.windows(2).map(|w|{
+        let d=[w[1][0]-w[0][0],w[1][1]-w[0][1]];
+        let f=(((p[0]-w[0][0])*d[0]+(p[1]-w[0][1])*d[1])/(d[0]*d[0]+d[1]*d[1]).max(1e-6)).clamp(0.,1.);
+        dist(p,[w[0][0]+d[0]*f,w[0][1]+d[1]*f])
+    }).fold(f32::MAX,f32::min);
+    let near=lines.iter().enumerate().filter(|(i,_)|!hidden(*i)).map(|(i,l)|(i,away(l))).min_by(|a,b|a.1.total_cmp(&b.1)).filter(|v|v.1<reach);
+    near.map(|v|v.0).or_else(||{
+        let area=|l:&Vec<[f32;2]>|{let b=bbox(l);(b[2]-b[0])*(b[3]-b[1])};
+        lines.iter().enumerate().filter(|(i,l)|l.len()>3&&!hidden(*i)&&contains(l,p))
+            .min_by(|a,b|area(a.1).total_cmp(&area(b.1))).map(|v|v.0)
+    })
 }
 
 /// Corners and sides of a selection frame.
@@ -4644,7 +5675,8 @@ fn open_library_folder(){
 
 /// The object library inside the workshop: choosing a card opens it as drawings.
 fn gallery(ui:&mut Ui,pad:&mut SketchPad){
-    let card=|ui:&mut Ui,name:&str,strokes:&[Stroke]|->bool{
+    // Tells if it was chosen, and if its bin was.
+    let card=|ui:&mut Ui,name:&str,strokes:&[Stroke],bin:bool|->(bool,bool){
         ui.allocate_ui(Vec2::new(150.,136.),|ui|ui.vertical(|ui|{
             let (rect,resp)=ui.allocate_exact_size(Vec2::new(150.,112.),Sense::click());
             let p=ui.painter_at(rect);
@@ -4652,89 +5684,196 @@ fn gallery(ui:&mut Ui,pad:&mut SketchPad){
             p.rect_stroke(rect,8.,egui::Stroke::new(1.,if resp.hovered(){ACCENT}else{Color32::from_gray(205)}),StrokeKind::Inside);
             if strokes.is_empty(){p.text(rect.center(),Align2::CENTER_CENTER,"✏",egui::FontId::proportional(30.),TEXT_SOFT);}
             paint_fit(&p,rect.shrink(12.),strokes);
-            ui.label(name);
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+            let thrown=bin&&ui.horizontal(|ui|{
+                ui.spacing_mut().item_spacing.x=6.;
+                let thrown=removal::bin(ui,name);
+                ui.add(egui::Label::new(name).truncate());
+                thrown
+            }).inner;
+            if !bin{ui.label(name);}
+            (resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked(),thrown)
         }).inner).inner
     };
     let sketch=|lines:&crate::sketch::Lines|lines.iter().map(|l|Stroke{pts:l.clone(),color:[45,45,55,255],width:2.4}).collect::<Vec<_>>();
     ScrollArea::vertical().id_salt("gallery").auto_shrink(false).show(ui,|ui|{
         ui.spacing_mut().item_spacing=Vec2::new(12.,8.);
-        ui.heading("Choisissez un modèle à éditer");
-        ui.label(RichText::new("Il s’ouvre en dessins de face et de profil, une forme par partie du corps. Le modèle d’origine n’est pas modifié.").color(TEXT_SOFT));
-        ui.add_space(6.);
         let cam=obj3d::Camera::default();
-        let all=obj3d::templates();
-        let mut categories=obj3d::categories();
-        categories.sort_by_key(|c|*c!=crate::library::MODELS&&*c!=crate::library::MY_CATEGORY);
-        let mut chosen=None;
-        for cat in categories{
-            let list:Vec<_>=all.iter().filter(|t|t.category==cat).collect();
-            if list.is_empty(){continue}
-            ui.strong(if cat=="Personnages"{"Humains"}else if cat=="Formes"{"Formes simples"}else{cat});
-            ui.horizontal_wrapped(|ui|for t in list{
-                let mut o=Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[45,45,55,255]);
-                o.size*=0.6;
-                if card(ui,t.name,&obj3d::strokes(std::slice::from_ref(&o),&cam)){chosen=Some(*t);}
-            });
-            ui.add_space(6.);
-        }
-        ui.strong("Partir d’un dessin");
-        ui.horizontal_wrapped(|ui|{
-            if card(ui,"Feuille blanche",&[]){pad.start(Default::default(),0);}
-            let owl=crate::sketch::owl();
-            if card(ui,"Chouette",&sketch(&owl[0])){pad.start(owl,3);}
-            let l=crate::anatomy::quadruped();
-            if card(ui,"Quadrupède",&sketch(&l)){pad.start([l,vec![]],2);}
-            let l=crate::anatomy::lantern();
-            if card(ui,"Automate",&sketch(&l)){pad.start([l,vec![]],1);}
-            let l=crate::ink::robot();
-            if card(ui,"Robot",&sketch(&l)){pad.start([l,vec![]],0);}
+        let small=|t:&'static Template|{
+            let mut o=Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[45,45,55,255]);
+            o.size*=0.6;
+            obj3d::strokes(std::slice::from_ref(&o),&cam)
+        };
+        let own=crate::library::own();
+        let mut mine=None;
+        let mut sample:Option<(Sample,&str)>=None;
+        ui.heading("Mes objets");
+        if own.is_empty(){ui.label(RichText::new("Rien pour l’instant : partez d’une feuille blanche ou d’un modèle d’exemple.").color(TEXT_SOFT));}
+        pad.removal.line(ui);
+        ui.with_layout(Layout::left_to_right(Align::TOP).with_main_wrap(true),|ui|for t in &own{
+            let (open,bin)=card(ui,t.name,&small(t),true);
+            if open{mine=Some(*t);}
+            if bin{pad.removal.ask=Some(*t);}
         });
-        if let Some(t)=chosen{
-            let o=Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[40,43,56,255]);
-            pad.open(&o,None);
+        ui.add_space(10.);
+        ui.heading("Nouvel objet");
+        ui.label(RichText::new("Dessinez d’abord la face, ou d’abord le profil quand les deux flancs sont pareils. L’autre vue est facultative.").color(TEXT_SOFT));
+        ui.horizontal_wrapped(|ui|{
+            for (name,side) in [("Feuille blanche : face",false),("Feuille blanche : profil",true)]{
+                if card(ui,name,&[],false).0{pad.start(Default::default(),0,side);}
+            }
+        });
+        ui.add_space(10.);
+        ui.heading("Modèles d’exemple");
+        ui.label(RichText::new("Choisissez-en un et donnez-lui un nom : il devient un de vos objets. L’exemple reste intact.").color(TEXT_SOFT));
+        let sheets=sheets();
+        ui.horizontal_wrapped(|ui|for name in ["Chat","Oiseau","Mannequin","Automate"]{
+            if let Some(k)=sheets.iter().position(|s|s.0==name){
+                if card(ui,name,&sketch(&sheets[k].1[0]),false).0{sample=Some((Sample::Sheet(k),name));}
+            }else if let Some(t)=obj3d::find("studio_adulte"){if card(ui,name,&small(t),false).0{sample=Some((Sample::Model(t),name));}}
+        });
+        if let Some(t)=mine{
+            pad.open(&Object3D::new(t,[CANVAS_W*0.5,CANVAS_H*0.5],[40,43,56,255]),None);
+            // Saved from a case, it goes by the name of its card.
+            if pad.name.is_empty(){pad.name=t.name.into();}
+            pad.find_images(ui.ctx());
         }
+        if let Some((what,name))=sample{pad.naming=Some(Naming{what,name:crate::library::free_name(name),fresh:true});}
     });
+    name_window(ui.ctx(),pad);
+    pad.removal.window(ui.ctx());
+}
+
+/// A sample to start from: a model that comes with the app, or a drawing.
+#[derive(Clone,Copy)]
+enum Sample{Model(&'static Template),Sheet(usize)}
+/// The name being given to an object taken from a sample.
+struct Naming{what:Sample,name:String,fresh:bool}
+/// Drawings to start from: name, views, skeleton, and whether the first view is the profile.
+/// Only some of them are shown; the others serve the checks.
+fn sheets()->Vec<(&'static str,[crate::sketch::Lines;2],usize,bool)>{
+    vec![
+        ("Chat",[crate::anatomy::quadruped(),vec![]],2,true),
+        ("Oiseau",[parts::bird().0,vec![]],3,true),
+        ("Chouette",crate::sketch::owl(),3,false),
+        ("Automate",[crate::anatomy::lantern(),vec![]],1,false),
+        ("Robot",[crate::ink::robot(),vec![]],0,false),
+    ]
+}
+fn name_window(ctx:&egui::Context,pad:&mut SketchPad){
+    let Some(mut n)=pad.naming.take() else{return};
+    let (mut go,mut stop)=(false,false);
+    let shown=egui::Modal::new(egui::Id::unique("object_name")).show(ctx,|ui|{
+        ui.set_width(320.);
+        ui.heading("Donnez un nom à votre objet");
+        ui.add_space(6.);
+        let edit=ui.add(egui::TextEdit::singleline(&mut n.name).char_limit(48).desired_width(300.));
+        if std::mem::take(&mut n.fresh){
+            edit.request_focus();
+            // The suggested name is selected: typing replaces it.
+            let mut state=egui::TextEdit::load_state(ctx,edit.id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0),egui::text::CCursor::new(n.name.chars().count()))));
+            state.store(ctx,edit.id);
+        }
+        let taken=crate::library::reference_exists(&n.name);
+        let good=!taken&&!n.name.trim().is_empty();
+        if taken{ui.colored_label(Color32::from_rgb(162,55,29),"Un de vos objets porte déjà ce nom.");}
+        ui.add_space(6.);
+        ui.horizontal(|ui|{
+            go=ui.add_enabled(good,egui::Button::new(RichText::new("Créer l’objet").strong().color(Color32::WHITE)).fill(ACCENT)).clicked();
+            stop=ui.button("Annuler").clicked();
+        });
+        go|=good&&ui.input(|i|i.key_pressed(Key::Enter));
+    });
+    if go{pad.create(n.what,&n.name);}
+    else if !stop&&!shown.should_close(){pad.naming=Some(n);}
 }
 
 impl App {
+    /// A few objects in memory only, as if the person had made them (used by the checks).
+    pub fn pretend_objects(&mut self,ask:bool){
+        let list=[("chat","Minou"),("oiseau","Le grand oiseau du jardin"),("voiture","Auto")].into_iter().enumerate().filter_map(|(i,(id,name))|{
+            let o=Object3D::new(obj3d::find(id)?,[480.,270.],[0,0,0,255]);
+            crate::library::bake(&o,&format!("essai-{i}"),name)
+        }).collect();
+        obj3d::set_loaded(list);
+        if ask{
+            let t=crate::library::own().first().copied();
+            if let Some(p)=&mut self.pad{p.removal.ask=t;}else{self.removal.ask=t;}
+        }
+    }
     /// Shows the object library next to the drawing (used by the checks).
     pub fn show_objects(&mut self){self.tool=Tool::Object;}
     /// Opens the workshop on its library, or directly on a model (used by the checks).
     pub fn open_workshop(&mut self,id:Option<&str>,tab:usize,joints:bool,paint:bool){
         let mut pad=SketchPad::blank();
         pad.tab=GALLERY;
-        if let Some(t)=id.and_then(obj3d::find){
-            pad.open(&Object3D::new(t,[480.,270.],[40,43,56,255]),None);
-            if tab==2{pad.generate();}else{pad.tab=tab;}
+        let sheet=match id{
+            // An empty page with its skeleton, then the same with each leg drawn once.
+            Some("animal")=>Some(("",[vec![],vec![]],2,true)),
+            Some("gueule")=>Some(("",[crate::mouth::croc(),vec![]],2,true)),
+            Some("insecte")=>Some(("",[vec![],vec![]],4,true)),
+            Some("fourmi")=>Some(("",[crate::anatomy::ant(),vec![]],4,true)),
+            Some("animal-dessin")=>{let l=crate::anatomy::quadruped();Some(("",[[0,1,2,4,6,7].map(|i|l[i].clone()).to_vec(),vec![]],2,true))}
+            _=>id.and_then(|n|sheets().into_iter().find(|s|s.0.to_lowercase()==n.to_lowercase())),
+        };
+        let known=id.and_then(|n|sheets().iter().position(|s|s.0.to_lowercase()==n.to_lowercase()));
+        let model=id.and_then(obj3d::find);
+        if model.is_some()||sheet.is_some(){
+            if let Some(t)=model{pad.open(&Object3D::new(t,[480.,270.],[40,43,56,255]),None);}
+            else if let Some((name,views,kind,side))=sheet{if let Some(k)=known{pad.start_sheet(k);}else{pad.start(views,kind,side);}pad.name=name.into();pad.tool=MODIFY;}
+            if tab==2{pad.generate();}else if tab==MOUTH{pad.add_mouth(pad.no_jaw().is_none());}else{pad.tab=tab;}
             pad.picked=(tab<2&&!joints).then_some(0);
-            if paint{pad.try_brushes();}
+            if pad.views[0].is_empty(){pad.picked=None;pad.tool=if paint{PAINT}else{0};}
+            else if paint{pad.try_brushes();}
             if joints{pad.tool=2;pad.test_bone=Some(2);pad.test_bend=0.6;}
         }
+        // A skeleton made by hand: the main bone, then a neck and a leg pulled from it.
+        if id==Some("squelette"){pad.show_own();pad.tab=0;}
         self.pad=Some(pad);
+    }
+    /// Puts a picture under the drawing, takes a pattern from its middle and lays it on the
+    /// largest shape (used by the checks).
+    pub fn show_reference(&mut self,ctx:&egui::Context,file:PathBuf){
+        let Some(pad)=&mut self.pad else{return};
+        let tab=std::mem::take(&mut pad.tab);
+        pad.read_image(ctx,file);
+        for _ in 0..200{
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            pad.receive_image(ctx);
+            if !pad.waiting(){break}
+        }
+        if let Err(e)=pad.take_texture([110.,120.],[190.,190.]){pad.message=e;}
+        else{for k in [0u32,3,4]{pad.paint.fill(crate::paint::LINE+k,None,Some(pad.paint.textures[0].mean()),Some(0));}}
+        pad.tab=tab;
+        if tab==2{pad.generate();}
     }
     fn sketch_dialog(&mut self,ui:&mut Ui) {
         let ctx=ui.ctx().clone();
         let mut pad=self.pad.take().unwrap();
         let mut close=false;
         let mut apply=false;
-        let mut save_model=false;
+        let naming=pad.naming.is_some();
         egui::Panel::top("atelier_top").frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(10)).show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
-                ui.heading("Atelier 3D");
+                ui.heading("Atelier d’objets");
                 ui.separator();
                 if ui.selectable_label(pad.tab==GALLERY,"Bibliothèque").clicked(){pad.tab=GALLERY;pad.preview=None;pad.picked=None;pad.message.clear();}
-                let sideways=pad.link.as_ref().is_some_and(|l|l.sideways);
-                for (i,title) in (if sideways{["1   Côté","2   Face"]}else if pad.link.is_some(){["1   Face","2   Profil"]}else{["1   Face","2   Profil facultatif"]}).iter().enumerate(){
+                let titles=match (pad.sideways(),pad.link.is_some()){
+                    (true,true)=>["1   Profil","2   Face"],(false,true)=>["1   Face","2   Profil"],
+                    (true,false)=>["1   Profil","2   Face facultative"],(false,false)=>["1   Face","2   Profil facultatif"],
+                };
+                for (i,title) in titles.iter().enumerate(){
                     if ui.selectable_label(pad.tab==i,*title).clicked(){if pad.tool!=PAINT{pad.tool=if pad.link.is_some(){MODIFY}else{0};}pad.tab=i;pad.preview=None;pad.picked=None;pad.message.clear();}
                 }
-                if pad.tab<2{
+                parts::tabs(ui,&mut pad);
+                if pad.tab!=GALLERY{mouth_ui::tab(ui,&mut pad);}
+                if pad.tab<2||pad.tab==APART||pad.tab==MOUTH{
                     if ui.add(egui::Button::new(RichText::new("Calculer la 3D").strong().color(Color32::WHITE)).fill(ACCENT)).clicked(){pad.generate();}
-                }else if pad.tab==2{ui.strong("3   Volume");}
+                }else if pad.tab==2{ui.strong(format!("{}   Volume",3+pad.pieces().len()));}
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     close=ui.button("Fermer").clicked();
                     if ui.button(if pad.fullscreen{"Quitter le plein écran"}else{"Plein écran"}).clicked()
-                        ||ctx.input(|i|i.key_pressed(Key::F11)||(pad.fullscreen&&i.key_pressed(Key::Escape))){
+                        ||ctx.input(|i|i.key_pressed(Key::F11)||(pad.fullscreen&&!naming&&i.key_pressed(Key::Escape))){
                         pad.fullscreen=!pad.fullscreen;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(pad.fullscreen));
                     }
@@ -4745,15 +5884,28 @@ impl App {
             ScrollArea::vertical().show(ui,|ui|{
                 if pad.tab==GALLERY{
                     ui.heading("Bibliothèque");
-                    ui.label("Cliquez sur un modèle pour le transformer en dessins modifiables, puis recalculez son volume.");
+                    ui.label("Ouvrez un de vos objets, ou créez-en un depuis une feuille blanche ou un modèle d’exemple.");
                     ui.add_space(8.);
-                    ui.label("Vos modèles enregistrés apparaissent aussi ici.");
+                    ui.label("Vos objets apparaissent ensuite dans la bibliothèque, à côté du dessin.");
                     ui.separator();
                     if ui.button("📂 Dossier des modèles").clicked(){open_library_folder();}
                     if ui.button("🔄 Recharger").clicked(){pad.message=reload_library();}
                     if !pad.message.is_empty(){ui.small(&pad.message);}
+                }else if pad.tab==APART{
+                    parts::part_panel(ui,&mut pad);
+                }else if pad.tab==MOUTH{
+                    mouth_ui::mouth_panel(ui,&mut pad);
                 }else if pad.tab<2{
                     if pad.tool==2 && !pad.anatomy.active() && pad.link.is_none(){pad.tool=0;}
+                    save_box(ui,&mut pad);
+                    ui.separator();
+                    if pad.link.is_none(){
+                        ui.strong("Dessin principal");
+                        ui.horizontal(|ui|for (on,name,help) in [(false,"Face","Le modèle est vu de face ; un profil peut préciser son épaisseur"),
+                            (true,"Profil","Le modèle est vu de côté et ses deux flancs sont pareils ; une face peut préciser sa largeur")]{
+                            if ui.selectable_label(pad.side.is_some()==on,name).on_hover_text(help).clicked(){pad.set_side(on);}
+                        });
+                    }
                     if let Some(t)=pad.model(){
                         ui.strong(t.name);
                         if t.bones.len()>1{
@@ -4773,17 +5925,10 @@ impl App {
                         }
                         ui.add_space(4.);
                     }else if pad.tab==0{
-                        ui.strong("Squelette");
-                        for (k,name) in crate::anatomy::KINDS.iter().enumerate(){
-                            if ui.selectable_label(pad.anatomy.kind==k,*name).clicked() && pad.anatomy.kind!=k{
-                                pad.checkpoint();pad.anatomy=crate::anatomy::Anatomy::preset(k);pad.tool=0;
-                            }
-                        }
-                        if pad.anatomy.active(){
-                            if ui.selectable_label(pad.tool==2,"Ajuster les articulations").clicked(){pad.tool=2;}
-                            ui.small("Déplacez les points bleus. Les deux points orange définissent la base et le haut de la tête.");
-                        }
+                        skeleton_ui::panel(ui,&mut pad);
                     }
+                    parts::parts_box(ui,&mut pad);
+                    if pad.tab==APART{return}
                     ui.strong("Outils");
                     ui.horizontal(|ui|{
                         ui.selectable_value(&mut pad.tool,MODIFY,"Modifier").on_hover_text("Choisir une forme, la déplacer, changer sa taille");
@@ -4799,6 +5944,24 @@ impl App {
                             ui.checkbox(&mut pad.symmetric,"Symétrie gauche / droite");
                             if pad.tool==MODIFY{ui.checkbox(&mut pad.together,"Avec les parties attachées");}
                         }
+                        if let (0,Some(i),Some(side))=(pad.tab,pad.picked,&pad.side){
+                            use crate::solid::profile::{AUTO,BOTH,DETAIL,FOLD,MIDDLE};
+                            let mut place=side.place(i);
+                            let winged=side.pieces.iter().any(|p|p.kind==crate::solid::pieces::WING);
+                            ui.label("Cette forme est :");
+                            for (k,name,help) in [(AUTO,"Automatique","Croquade devine sa place"),(MIDDLE,"Au milieu","Corps, tête, queue : une seule fois"),
+                                (BOTH,"Des deux côtés","Patte, oreille, aile : une fois sur chaque flanc"),(DETAIL,"Un détail","Œil, tache, couture : dessiné sur chaque flanc"),
+                                (FOLD,"L’aile repliée","Montrée quand l’animal est posé, à la place de l’aile ouverte")]{
+                                if k==FOLD&&!winged{continue}
+                                ui.radio_value(&mut place,k,name).on_hover_text(help);
+                            }
+                            if place!=side.place(i){
+                                pad.checkpoint();
+                                // The strokes of a same outline go together.
+                                let lines=pad.views[0].clone();
+                                if let Some(s)=&mut pad.side{for k in crate::solid::profile::mates(&lines,s,i){s.set(k,place);}}
+                            }
+                        }
                         let delete=ui.add_enabled(pad.picked.is_some(),egui::Button::new("🗑 Supprimer la forme")).clicked();
                         if delete||(pad.grab.is_none()&&ctx.input(|i|i.key_pressed(Key::Delete)||i.key_pressed(Key::Backspace))){pad.remove_picked();}
                     }
@@ -4806,19 +5969,24 @@ impl App {
                         ui.add(egui::Slider::new(&mut pad.tube_radius,3.0..=20.).text("Rayon"));
                         ui.small("Un trait forme un membre rond. Reliez-le au corps.");
                     }
-                    if pad.tool!=PAINT&&(pad.link.is_none()||pad.tool!=2){ui.label(if pad.tool==MODIFY{"Cliquez sur une forme, puis glissez-la ou tirez les carrés orange."}else if pad.tool==PUSH{"Tirez un contour pour le déformer autour du pointeur."}
+                    if pad.tool<PAINT&&pad.tool!=HOOK&&(pad.link.is_none()||pad.tool!=2){ui.label(if pad.tool==MODIFY{"Cliquez sur une forme, puis glissez-la ou tirez les carrés orange."}else if pad.tool==PUSH{"Tirez un contour pour le déformer autour du pointeur."}
                         else if pad.link.is_some(){"Un nouveau contour fermé ajoute un volume. Tracé à l’intérieur d’une forme, il devient un détail."}
+                        else if pad.side.is_some(){if pad.tab==0{"Dessinez le modèle de côté, nez vers la droite. Chaque patte, oreille ou œil se retrouve sur l’autre flanc. Fermez les contours et séparez les membres."}
+                            else{"Dessinez le modèle vu de face : ses largeurs remplacent celles qui sont calculées. Les deux vues sont alignées selon leur hauteur."}}
                         else if pad.tab==0{"Dessinez la silhouette et ses détails. Fermez les contours et séparez les membres."}else{"Dessinez le contour de côté, nez vers la droite. Les deux vues sont alignées selon leur hauteur."});}
                     ui.add_space(8.);
+                    ui.separator();
+                    refs::panel(ui,&mut pad);
+                    ui.separator();
                     paint_panel(ui,&mut pad);
                     ui.add_space(8.);
-                    ui.checkbox(&mut pad.guide,if pad.tab==0||pad.link.is_some(){"Lignes de repère"}else{"Voir la face en bleu"});
+                    ui.checkbox(&mut pad.guide,if pad.tab==0||pad.link.is_some(){"Lignes de repère"}else if pad.side.is_some(){"Voir le profil en bleu"}else{"Voir la face en bleu"});
                     ui.separator();
                     history(ui,&mut pad);
                     if ui.button("Effacer cette vue").clicked(){
                         pad.checkpoint();pad.picked=None;
                         pad.views[pad.tab].clear();
-                        if pad.tab==0{pad.paint.clear();pad.frame=None;}
+                        if pad.tab==0{pad.paint.wash();pad.mouth=None;if let Some(s)=&mut pad.side{s.places.clear();}}
                         if pad.tab==0&&pad.link.is_some(){pad.views[1].clear();pad.link=None;pad.base=None;}
                         // Without its second drawing, a model gets its own depth back.
                         if let Some(l)=&mut pad.link{for p in &mut l.pieces{p.lines[1]=None;}}
@@ -4831,39 +5999,37 @@ impl App {
                             for p in lines.iter_mut().flatten(){*p=[150.+(p[0]-(l+r)*0.5)*scale,160.+(p[1]-(t+b)*0.5)*scale];}
                             pad.checkpoint();pad.picked=None;
                             if pad.link.take().is_some(){pad.base=None;pad.views=Default::default();}
-                            if pad.tab==0||pad.link.is_none()&&pad.views[0].is_empty(){pad.paint.clear();pad.frame=None;}
+                            if pad.tab==0||pad.link.is_none()&&pad.views[0].is_empty(){pad.paint.wash();}
+                            if pad.tab==0{pad.mouth=None;}
+                            if let (0,Some(s))=(pad.tab,&mut pad.side){s.places.clear();}
                             pad.views[pad.tab]=lines;
                         }
                     }
                     ui.add_space(18.);
                     if ui.add_sized([184.,36.],egui::Button::new(RichText::new("Calculer la 3D").strong().color(Color32::WHITE)).fill(ACCENT)).clicked(){pad.generate();}
-                    if !pad.message.is_empty(){ui.colored_label(Color32::from_rgb(162,55,29),&pad.message);}
                 }else{
-                    ui.heading("Modèle 3D");
-                    ui.add(egui::TextEdit::singleline(&mut pad.name).hint_text("Nom du modèle").char_limit(48).desired_width(180.));
-                    let known=crate::library::reference_exists(&pad.name);
-                    save_model=ui.add_enabled(!pad.name.trim().is_empty(),egui::Button::new(if known{"Mettre à jour le modèle"}else{"Enregistrer le modèle"}))
-                        .on_hover_text(if known{"Remplace le modèle de ce nom dans Mes modèles 3D, couleurs comprises. Pour garder les deux, changez le nom."}
-                            else{"Ajoute le modèle et ses couleurs à Mes modèles 3D, sans la pose"}).clicked();
-                    if !pad.message.is_empty(){ui.colored_label(if pad.message.starts_with('«'){Color32::from_rgb(40,120,60)}else{Color32::from_rgb(162,55,29)},&pad.message);}
+                    ui.heading("Volume");
+                    save_box(ui,&mut pad);
                     ui.separator();
                     paint_panel(ui,&mut pad);
                     history(ui,&mut pad);
                     if pad.tab!=2{return}
                     ui.separator();
                     ui.checkbox(&mut pad.wire,"Voir le maillage");
-                    let bones:Vec<&'static str>=pad.preview.as_ref().map_or(vec![],|o|o.template().map_or(vec![],|t|
-                        t.bones.iter().enumerate().map(|(i,b)|if o.anatomy.active(){o.anatomy.label(i,b.name)}else{b.name}).collect()));
-                    if bones.len()>1{
+                    parts::try_parts(ui,&mut pad);
+                    mouth_ui::try_mouth(ui,&mut pad);
+                    let bones=pad.preview.as_ref().map_or(vec![],|o|o.joint_names());
+                    if !bones.is_empty()&&(pad.side.is_none()||pad.anatomy.active()){
                         ui.checkbox(&mut pad.bones,"Voir le squelette");
                         ui.collapsing("Tester les articulations",|ui|{
                             ui.spacing_mut().slider_width=88.;
-                            let now=pad.test_bone.or_else(||pad.head()).unwrap_or(1).min(bones.len()-1);
+                            let now=pad.test_bone.or_else(||pad.head()).filter(|n|bones.iter().any(|b|b.0==*n)).unwrap_or(bones[0].0);
                             let mut chosen=now;
-                            egui::ComboBox::from_id_salt("test_bone").width(170.).selected_text(bones[now]).show_ui(ui,|ui|{
-                                for (i,name) in bones.iter().enumerate().skip(1){ui.selectable_value(&mut chosen,i,*name);}
+                            let shown=bones.iter().find(|b|b.0==now).map_or("",|b|&b.1);
+                            egui::ComboBox::from_id_salt("test_bone").width(170.).selected_text(shown).show_ui(ui,|ui|{
+                                for (i,name) in &bones{ui.selectable_value(&mut chosen,*i,name);}
                             });
-                            if chosen!=now{pad.test_bone=Some(chosen);pad.test_turn=0.;pad.test_nod=0.;pad.test_bend=0.;}
+                            if chosen!=now||pad.test_bone.is_some_and(|b|b!=now){pad.test_bone=Some(chosen);pad.test_turn=0.;pad.test_nod=0.;pad.test_bend=0.;}
                             angle_slider(ui,&mut pad.test_bend,"Plier");
                             angle_slider(ui,&mut pad.test_turn,"Tourner");
                             angle_slider(ui,&mut pad.test_nod,"Incliner");
@@ -4877,14 +6043,15 @@ impl App {
                     if pad.tool!=PAINT{ui.label("Glissez sur le personnage pour le tourner ou l’incliner.");}
                     ui.horizontal_wrapped(|ui|{
                         let quarter=std::f32::consts::FRAC_PI_2;
-                        for (title,a) in if pad.link.as_ref().is_some_and(|l|l.sideways){[("Côté",0.),("¾",0.76),("Face",quarter),("Arrière",-quarter)]}
+                        for (title,a) in if pad.sideways(){[("Profil",0.),("¾",0.76),("Face",quarter),("Arrière",-quarter)]}
                             else{[("Face",0.),("¾",-0.76),("Profil",-quarter),("Dos",std::f32::consts::PI)]}{
                             if ui.selectable_label((pad.angle-a).abs()<0.01,title).clicked(){pad.angle=a;pad.pitch=0.;}
                         }
+                        if ui.selectable_label(pad.pitch==-1.5,"Dessus").clicked(){pad.angle=0.;pad.pitch=-1.5;}
                     });
                     ui.separator();
                     ui.spacing_mut().slider_width=115.;
-                    if !pad.views[1].is_empty(){profile_control(ui,&mut pad.strength);}
+                    if !pad.views[1].is_empty(){let side=pad.sideways();profile_control(ui,&mut pad.strength,side);}
                     ui.label("Profondeur générale");
                     ui.add(egui::Slider::new(&mut pad.depth,0.45..=1.8));
                     if pad.link.is_none(){
@@ -4908,46 +6075,48 @@ impl App {
         });
         let gap=if pad.tab==GALLERY{18}else{0};
         egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(gap)).show(ui,|ui|{
-            if pad.tab==GALLERY{gallery(ui,&mut pad);}else if pad.tab==2{pad.show_volume(ui);}else{pad.draw(ui);}
+            if pad.tab==GALLERY{gallery(ui,&mut pad);}else if pad.tab==APART{pad.draw_part(ui);}else if pad.tab==MOUTH{pad.draw_mouth_sheet(ui);}else if pad.tab==2{pad.show_volume(ui);}else{pad.draw(ui);}
         });
-        if save_model {
-            if let Some(o)=&mut pad.preview{
-                o.paint=pad.paint.clone();
-                pad.message=crate::library::save_reference(o,&pad.name).unwrap_or_else(|e|e);
-            }
-        }
         if !close&&!apply{self.pad=Some(pad);return}
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(pad.original_fullscreen));
         if !apply{return}
         if let Some(mut o)=pad.preview{
             o.joints.fill([0.;3]);
+            if o.mouth.is_some(){crate::mouth::say(&mut o,0);}
             if let Some(i)=pad.editing{
                 self.push_undo();
                 if let Some(old)=self.target_mut().and_then(|d|d.objects.get_mut(i)){
                     if old.template!=o.template||old.link.is_some()&&o.link.is_none(){
                         // Redrawn from scratch: only its place on the sheet is kept.
-                        o.pos=old.pos;o.depth=old.depth;o.rot=old.rot;o.color=old.color;o.width=old.width;o.uid=old.uid;
+                        o.pos=old.pos;o.depth=old.depth;o.grounded=old.grounded;o.rot=old.rot;o.color=old.color;o.width=old.width;o.uid=old.uid;
                         *old=o.clone();
                         if self.edit_all{crate::motion::wear_everywhere(&mut self.project,&o);}
+                        crate::stage::settle_all(&mut self.project,o.uid);
                         return
                     }
                     if old.ink.is_empty(){old.marks.clear();}
-                    old.link=o.link;old.paint=o.paint;
+                                        if !old.anatomy.alike(&o.anatomy)||old.sideways()!=o.sideways(){old.joints.fill([0.;3]);}
                     old.model_name=o.model_name;old.brush=o.brush;
-                    if old.anatomy.kind!=o.anatomy.kind{old.joints.fill([0.;3]);}
+                    crate::solid::pieces::tidy(&mut old.joints,o.anatomy.kind==3,old.side.as_ref(),o.side.as_ref());
+                    old.side=o.side;old.folded=o.folded;
                     old.anatomy=o.anatomy;
-                    old.ink=o.ink;old.profile=o.profile;old.depth_zones=o.depth_zones;
+                    old.link=o.link;old.paint=o.paint;old.mouth=o.mouth;
+                    old.ink=o.ink;old.sheet=o.sheet;old.profile=o.profile;old.depth_zones=o.depth_zones;
                     old.profile_strength=o.profile_strength;old.roundness=o.roundness;old.stretch[2]=o.stretch[2];old.shape=o.shape;
                     let new=old.clone();
                     if self.edit_all{crate::motion::wear_everywhere(&mut self.project,&new);}
+                    crate::stage::settle_all(&mut self.project,new.uid);
                 }
             }else if let Some(t)=o.template(){
                 self.insert_object(t);
+                let cam=self.panel().camera;
                 if let Some(i)=self.sel_obj_index(){
                     if let Some(d)=self.target_mut(){
                         o.pos=d.objects[i].pos;
                         o.color=d.objects[i].color;
                         o.uid=d.objects[i].uid;
+                        o.grounded=true;
+                        crate::stage::settle(&mut o,&cam);
                         d.objects[i]=o;
                     }
                 }
@@ -4964,6 +6133,16 @@ fn history(ui:&mut Ui,pad:&mut SketchPad){
         if ui.add_enabled(!pad.undo.is_empty(),egui::Button::new("Annuler")).clicked()||back{pad.undo_step(false);}
         if ui.add_enabled(!pad.redo.is_empty(),egui::Button::new("Rétablir")).clicked()||again{pad.undo_step(true);}
     });
+}
+
+/// Name of the model, and what became of it.
+fn save_box(ui:&mut Ui,pad:&mut SketchPad){
+    ui.add(egui::TextEdit::singleline(&mut pad.name).hint_text("Nom de l’objet").char_limit(48).desired_width(180.));
+    let known=crate::library::reference_exists(&pad.name);
+    if ui.add_enabled(!pad.name.trim().is_empty(),egui::Button::new(if known{"Mettre à jour l’objet"}else{"Enregistrer l’objet"}))
+        .on_hover_text(if known{"Remplace votre objet de ce nom, couleurs et images de référence comprises. Pour garder les deux, changez le nom."}
+            else{"Ajoute l’objet à votre bibliothèque avec ses couleurs, sans la pose"}).clicked(){pad.save();}
+    if !pad.message.is_empty(){ui.colored_label(if pad.message.starts_with('«'){Color32::from_rgb(40,120,60)}else{Color32::from_rgb(162,55,29)},&pad.message);}
 }
 
 /// The brushes of the workshop, with their size and colour.
@@ -5011,24 +6190,52 @@ fn paint_panel(ui:&mut Ui,pad:&mut SketchPad){
             ui.spacing_mut().item_spacing=Vec2::splat(4.);
             for row in PALETTE.chunks(8){ui.horizontal(|ui|for c in row{
                 let (rect,resp)=ui.allocate_exact_size(Vec2::splat(19.),Sense::click());
-                let on=!pad.empty&&pad.tint[..3]==c[..];
+                let on=!pad.empty&&(pad.pen!=FILL||pad.motif.is_none())&&pad.tint[..3]==c[..];
                 ui.painter().rect_filled(rect,4.,Color32::from_rgb(c[0],c[1],c[2]));
                 ui.painter().rect_stroke(rect,4.,egui::Stroke::new(if on{2.5}else{1.},if on{ACCENT}else{Color32::from_gray(170)}),StrokeKind::Outside);
-                if resp.clicked(){pad.tint=[c[0],c[1],c[2],255];pad.empty=false;}
+                if resp.clicked(){pad.tint=[c[0],c[1],c[2],255];pad.empty=false;pad.motif=None;}
             });}
         });
         ui.horizontal(|ui|{
             ui.label("Autre couleur");
             let mut c=Color32::from_rgb(pad.tint[0],pad.tint[1],pad.tint[2]);
-            if egui::color_picker::color_edit_button_srgba(ui,&mut c,egui::color_picker::Alpha::Opaque).changed(){pad.tint=c.to_array();pad.empty=false;}
+            if egui::color_picker::color_edit_button_srgba(ui,&mut c,egui::color_picker::Alpha::Opaque).changed(){pad.tint=c.to_array();pad.empty=false;pad.motif=None;}
         });
     }
+    if pad.pen==FILL{textures(ui,pad);}
     if pad.pen==FILL{ui.checkbox(&mut pad.empty,"Retirer la couleur");}
     else if pad.pen!=ERASE{ui.checkbox(&mut pad.inside,"Rester dans la forme").on_hover_text("La couleur ne déborde pas sur les formes voisines");}
-    ui.checkbox(&mut pad.both,if pad.link.as_ref().is_some_and(|l|l.sideways){"Peindre aussi l’autre flanc"}else{"Symétrie gauche / droite"});
+    let side=pad.sideways();
+    ui.checkbox(&mut pad.both,if side{"Peindre aussi l’autre flanc"}else{"Symétrie gauche / droite"});
     ui.small(if volume{"Peignez avec le bouton gauche. Glissez avec le bouton droit pour tourner le modèle."}
         else{"Peignez directement sur le dessin : la couleur suit le modèle en 3D."});
-    if ui.add_enabled(!pad.paint.is_empty(),egui::Button::new("Effacer toute la peinture")).clicked(){pad.checkpoint();pad.paint.clear();}
+    if ui.add_enabled(!pad.paint.is_empty(),egui::Button::new("Effacer toute la peinture")).clicked(){pad.checkpoint();pad.paint.wash();}
+}
+
+/// Patterns taken from the pictures, laid by the bucket like a colour.
+fn textures(ui:&mut Ui,pad:&mut SketchPad){
+    ui.label("Textures");
+    if pad.paint.textures.is_empty(){
+        ui.small("Aucune. Chargez une image de référence dans la vue 1 ou 2, puis « Prélever une texture ».");
+        return
+    }
+    ui.horizontal_wrapped(|ui|{
+        ui.spacing_mut().item_spacing=Vec2::splat(6.);
+        for i in 0..pad.paint.textures.len(){
+            let (rect,resp)=ui.allocate_exact_size(Vec2::splat(40.),Sense::click());
+            let on=!pad.empty&&pad.motif==Some(i as u16);
+            refs::swatch(ui.painter(),rect,&pad.paint.textures[i]);
+            ui.painter().rect_stroke(rect,3.,egui::Stroke::new(if on{3.}else{1.},if on||resp.hovered(){ACCENT}else{Color32::from_gray(170)}),StrokeKind::Outside);
+            if resp.on_hover_text("Cliquez ici, puis sur une forme du modèle").clicked(){pad.motif=Some(i as u16);pad.empty=false;}
+        }
+    });
+    let Some(i)=pad.motif.map(|m|m as usize).filter(|&m|m<pad.paint.textures.len()) else{return};
+    ui.spacing_mut().slider_width=84.;
+    let mut k=pad.paint.textures[i].scale;
+    let resp=ui.add(egui::Slider::new(&mut k,0.1..=6.).logarithmic(true).custom_formatter(|v,_|format!("{:.0} %",v*100.)).text("Motif"));
+    if resp.drag_started()||resp.changed()&&!resp.dragged(){pad.checkpoint();}
+    pad.paint.textures[i].scale=k;
+    if ui.button("Supprimer cette texture").clicked(){pad.checkpoint();pad.paint.drop_texture(i);pad.motif=None;}
 }
 
 fn brush_picker(ui:&mut Ui,brush:&mut u8){
@@ -5037,11 +6244,12 @@ fn brush_picker(ui:&mut Ui,brush:&mut u8){
     }
 }
 
-fn profile_control(ui:&mut Ui,v:&mut f32){
-    ui.strong("Influence du profil");
+/// How much the second drawing counts: the face if `sideways`, else the profile.
+fn profile_control(ui:&mut Ui,v:&mut f32,sideways:bool){
+    ui.strong(if sideways{"Influence de la face"}else{"Influence du profil"});
     ui.add(egui::Slider::new(v,0.0..=1.0).custom_formatter(|n,_|format!("{:.0} %",100.*n)));
     ui.horizontal_wrapped(|ui|{
-        for (label,f) in [("Face seule",0.),("Doux",0.4),("Complet",1.)]{
+        for (label,f) in [(if sideways{"Profil seul"}else{"Face seule"},0.),("Doux",0.4),("Complet",1.)]{
             if ui.selectable_label((*v-f).abs()<0.001,label).clicked(){*v=f;}
         }
     });

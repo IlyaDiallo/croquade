@@ -11,8 +11,14 @@ use std::collections::HashMap;
 use std::f32::consts::{PI,TAU};
 use std::rc::Rc;
 
+#[path="profile.rs"]
+pub mod profile;
+#[path="pieces.rs"]
+pub mod pieces;
 pub(crate) type P2=[f32;2];
-const ALL:u32=0xffff;
+/// Bones that carry a volume, one bit for each joint.
+pub type Mask=u128;
+const ALL:Mask=0xffff;
 const TORSO:usize=0;
 const HEAD:usize=1;
 // Bones of each group: body, head, two arms, two legs.
@@ -66,6 +72,8 @@ fn span(poly:&[P2],y:f32)->Option<(f32,f32,f32)>{
 #[derive(Clone)]
 struct Shape{
     line:usize,
+    /// A leg cut out of an animal drawn in one line.
+    cut:bool,
     poly:Vec<P2>,
     b:[f32;4],
     area:f32,
@@ -113,7 +121,7 @@ impl Shape{
         // A line scribbled over itself is a filled dot, not a volume.
         if total>half*2.*1.6 {return None}
         let thick=area/half;
-        let mut s=Self{line,b:bbox(&poly),poly,area,c,thick,axis:None};
+        let mut s=Self{line,cut:false,b:bbox(&poly),poly,area,c,thick,axis:None};
         if half/thick>4.2{s.axis=s.centreline();}
         Some(s)
     }
@@ -166,10 +174,81 @@ impl Shape{
     }
 }
 
+/// An outline drawn in several strokes that meet end to end becomes one line, kept at the number
+/// of its longest stroke; the others are left empty so that numbers do not move.
+/// Also gives, for each stroke, the number of the line it is now part of.
+pub(crate) fn weld(ink:&Lines,apart:impl Fn(usize)->bool)->(Lines,Vec<usize>){
+    let mut out=ink.clone();
+    let mut lead:Vec<usize>=(0..ink.len()).collect();
+    if ink.len()<2{return (out,lead)}
+    let [l,t,r,b]=crate::sketch::bounds(ink);
+    let near=0.055*(r-l).max(b-t);
+    // Open strokes, long enough to be a piece of outline.
+    let open:Vec<(usize,Vec<P2>)>=ink.iter().enumerate().filter(|(i,l)|l.len()>1&&!apart(*i)&&length(l)>2.*near&&dist(l[0],l[l.len()-1])>near.min(0.1*length(l)))
+        .map(|(i,l)|(i,resample(l,l.len().max(160)))).collect();
+    // The last bit of each end, from its tip: strokes may overshoot and cross.
+    let tail=|k:usize,end:usize|{
+        let l=&open[k].1;let n=l.len();
+        let step=length(l)/(n-1) as f32;
+        (0..n/3).map(move |i|(i,i as f32*step)).take_while(|v|v.1<=near).map(|(i,s)|(l[if end==0{i}else{n-1-i}],i,s)).collect::<Vec<_>>()
+    };
+    let mut meets:Vec<(f32,(usize,usize),(usize,usize),usize,usize)>=vec![];
+    for a in 0..open.len()*2{for b in a+1..open.len()*2{
+        let (p,q)=((a/2,a%2),(b/2,b%2));
+        if p.0==q.0{continue}
+        let tip=|(k,e):(usize,usize)|{let l=&open[k].1;l[if e==0{0}else{l.len()-1}]};
+        if dist(tip(p),tip(q))>near*3.{continue}
+        let other=tail(q.0,q.1);
+        let best=tail(p.0,p.1).iter().flat_map(|u|other.iter().map(move |v|(dist(u.0,v.0)+0.3*(u.2+v.2),dist(u.0,v.0),u.1,v.1)))
+            .filter(|v|v.1<=near).min_by(|a,b|a.0.total_cmp(&b.0));
+        if let Some((cost,_,i,j))=best{meets.push((cost,p,q,i,j));}
+    }}
+    meets.sort_by(|a,b|a.0.total_cmp(&b.0));
+    let mut next:HashMap<(usize,usize),((usize,usize),usize)>=HashMap::new();
+    let mut cut:HashMap<(usize,usize),usize>=HashMap::new();
+    for (_,p,q,i,j) in meets{
+        if next.contains_key(&p)||next.contains_key(&q){continue}
+        next.insert(p,(q,j));next.insert(q,(p,i));
+        cut.insert(p,i);cut.insert(q,j);
+    }
+    let mut seen=vec![false;open.len()];
+    // Chains with a free end first, then the loops.
+    let starts:Vec<(usize,usize)>=(0..open.len()*2).map(|a|(a/2,a%2)).filter(|e|!next.contains_key(e)).chain((0..open.len()).map(|k|(k,0))).collect();
+    for start in starts{
+        if seen[start.0]{continue}
+        let (mut at,mut line,mut mine,mut round)=(start,vec![],vec![],false);
+        loop{
+            let (k,e)=at;
+            if seen[k]{round=true;break}
+            seen[k]=true;mine.push(k);
+            let l=&open[k].1;
+            let c=|e:usize|cut.get(&(k,e)).copied().unwrap_or(0);
+            let mut bit=l[c(0)..l.len()-c(1)].to_vec();
+            if e==1{bit.reverse();}
+            line.append(&mut bit);
+            match next.get(&(k,1-e)){Some((n,_))=>at=*n,None=>break}
+        }
+        if mine.len()<2{continue}
+        // One last gap, tiny next to the whole outline.
+        round|=dist(line[0],line[line.len()-1])<0.02*length(&line);
+        if round{line.push(line[0]);}
+        else if dist(line[0],line[line.len()-1])>0.1*length(&line){continue}
+        let Some(all)=Shape::new(0,&line,0.24) else{continue};
+        // Several whole shapes that touch stay apart: two legs side by side, or almost one over
+        // the other, whose surfaces cancel out.
+        let own:Vec<f32>=mine.iter().filter_map(|&k|Shape::new(0,&open[k].1,0.24).map(|s|s.area)).collect();
+        if own.len()==mine.len()&&(!round||all.area<0.6*own.iter().copied().fold(0.,f32::max)){continue}
+        let main=mine.iter().map(|&k|open[k].0).max_by(|&a,&b|length(&ink[a]).total_cmp(&length(&ink[b]))).unwrap();
+        for &k in &mine{out[open[k].0].clear();lead[open[k].0]=main;}
+        out[main]=line;
+    }
+    (out,lead)
+}
+
 pub struct Part{
     pub verts:Vec<V3>,
     pub tris:Vec<[u32;3]>,
-    pub mask:u32,
+    pub mask:Mask,
     /// The single bone that carries it (models transferred from the library).
     pub bone:Option<usize>,
     /// Sharp edges to draw.
@@ -189,10 +268,60 @@ pub struct Solid{
     pub ends:Option<Vec<V3>>,
     /// Height of the figure compared with a drawn one.
     pub unit:f32,
+    /// Step in depth, inside one volume, that shows as a line.
+    pub jump:f32,
+    /// Ends of the bones in space, for the parts drawn apart (see pieces.rs).
+    pub tips:Vec<V3>,
+    /// Bones of these parts, each with the one that carries it, in that order.
+    pub extra:Vec<(usize,usize)>,
+    /// Open wings move the arms; how many joints the body itself has.
+    pub arms:bool,
+    pub base:usize,
+    /// How far from the middle each added part begins.
+    pub seats:Vec<f32>,
+    /// The profile also shows the wings folded.
+    pub fold:bool,
+}
+
+/// The bones of a free skeleton that carry a shape. `body` is the bone of the body itself: what
+/// hangs from it turns whole.
+fn carried(o:&Object3D,s:&Shape,among:&[usize],body:Option<usize>)->Vec<usize>{
+    // A bone that only begins in a shape, like a leg in the body, does not carry it.
+    let within=|b:usize|{let [p,q]=o.anatomy.ends(b);(0..=10).filter(|k|contains(&s.poly,mix2(p,q,*k as f32/10.))).count()>4};
+    let mine:Vec<usize>=among.iter().copied().filter(|&b|within(b)).collect();
+    let v=o.anatomy.covered(&|p|contains(&s.poly,p),s.b,if mine.is_empty(){among}else{&mine});
+    let other=v.iter().filter(|b|Some(b.0)!=body).map(|b|b.1).sum::<f32>();
+    let v:Vec<_>=v.into_iter().filter(|b|other<0.4||Some(b.0)!=body).collect();
+    let most=v.iter().map(|b|b.1).fold(0.,f32::max);
+    v.into_iter().filter(|b|b.1>0.12*most).map(|b|b.0).collect()
+}
+/// The joints of a free skeleton in space, once the volumes that hang from it are known.
+fn free_joints(o:&Object3D,s:&mut Solid){
+    use crate::anatomy::{unslot,SLOTS};
+    let a=&o.anatomy;
+    s.pivots=vec![[0.;3];SLOTS];
+    s.tips=vec![[0.;3];SLOTS];
+    s.base=1;
+    s.extra=a.carriers();
+    // The body first, then each joint in the middle of the limb that it moves.
+    for j in std::iter::once(0).chain(s.extra.iter().map(|e|e.0)){
+        let (b,_)=unslot(j).unwrap();
+        for (list,p) in [(&mut s.pivots,a.point(b)),(&mut s.tips,a.tip(b))]{
+            let z=s.parts.iter().filter(|q|q.mask>>j&1==1).flat_map(|q|&q.axis).min_by(|u,v|dist([u[0],u[1]],[p[0],p[1]]).total_cmp(&dist([v[0],v[1]],[p[0],p[1]]))).map_or(0.,|q|q[2]);
+            list[j]=[p[0],p[1],z];
+        }
+    }
+    // Nothing drawn for a bone: it stays in the plane of the one that carries it.
+    for (j,on) in s.extra.clone(){
+        if s.parts.iter().all(|q|q.mask>>j&1==0){
+            let z=s.tips[on][2];s.pivots[j][2]=z;s.tips[j][2]=z;
+        }
+    }
 }
 
 /// Rest position of the joints and end of each bone, in the plane of the drawing.
 fn bones(o:&Object3D)->Option<(Vec<V3>,Vec<V3>)>{
+    if o.anatomy.free(){return Some((vec![],vec![]))}
     if o.anatomy.active(){
         return Some(((0..16).map(|i|o.anatomy.point(i)).collect(),
             crate::anatomy::END.iter().map(|&i|o.anatomy.point(i)).collect()))
@@ -210,6 +339,11 @@ fn seg_dist(p:P2,a:V3,b:V3)->f32{
     let l=dist(a,b).max(1e-4);
     let f=((p[0]-a[0])*(b[0]-a[0])+(p[1]-a[1])*(b[1]-a[1]))/(l*l);
     dist(p,mix2(a,b,f.clamp(0.,1.)))
+}
+fn seg_dist3(p:V3,a:V3,b:V3)->f32{
+    let d=sub(b,a);
+    let f=dot(sub(p,a),d)/dot(d,d).max(1e-6);
+    len(sub(p,add(a,mul(d,f.clamp(0.,1.)))))
 }
 
 const RING:usize=36;
@@ -340,7 +474,8 @@ pub fn key(o:&Object3D)->Option<u64>{
     let mut h=crate::motion::Mix(0);
     crate::motion::outline(o,&mut h);
     serde_json::to_vec(&(o.roundness,o.depth_zones,o.profile_strength,&o.anatomy,&o.template)).ok()?.hash(&mut h);
-    serde_json::to_vec(&(&o.shape,o.link.is_some().then_some((&o.style,&o.edits,&o.added,o.blank_face)))).ok()?.hash(&mut h);
+    serde_json::to_vec(&(&o.shape,o.side.as_ref().map(|s|&s.places),o.folded,o.link.is_some().then_some((&o.style,&o.edits,&o.added,o.blank_face)))).ok()?.hash(&mut h);
+    crate::mouth::key(o,&mut h);
     Some(h.finish())
 }
 pub fn build(o:&Object3D)->Option<Rc<Solid>>{
@@ -348,9 +483,9 @@ pub fn build(o:&Object3D)->Option<Rc<Solid>>{
     let key=key(o)?;
     CACHE.with(|c|{
         if let Some(s)=c.borrow().get(&key){return s.clone()}
-        let s=match &o.link{Some(l)=>crate::transfer::build(o,l),None=>assemble(o)}.map(Rc::new);
+        let s=match &o.link{Some(l)=>crate::transfer::build(o,l),None if o.sideways()=>crate::mouth::shut(o).as_ref().map_or_else(||profile::build(o),profile::build).or_else(||assemble(o)),None=>assemble(o)}.map(|mut s|{crate::mouth::open(o,&mut s);Rc::new(s)});
         let mut c=c.borrow_mut();
-        if c.len()>40{c.clear();}
+        if c.len()>120{c.clear();}
         c.insert(key,s.clone());
         s
     })
@@ -405,7 +540,9 @@ fn assemble(o:&Object3D)->Option<Solid>{
     if loose>0.25*total{return None}
 
     // Which limb does each shape belong to? Start from the body and follow contacts.
+    let free=o.anatomy.free();
     let vote=|s:&Shape|{
+        if free{return None}
         let mut votes=[0f32;6];
         let [l,b,r,t]=s.b;
         for a in 0..14{for c in 0..14{
@@ -442,7 +579,7 @@ fn assemble(o:&Object3D)->Option<Solid>{
         if best.0>0.{parent[i]=j;}
         let s=&shapes[i];
         group[i]=if j!=torso && best.0>0. && group[j].is_some_and(|g|g!=TORSO){group[j]}
-        else if let (Some((axis,_)),false)=(&s.axis,quad){
+        else if let (Some((axis,_)),false)=(&s.axis,quad||free){
             let near=|p:P2|body.poly.iter().map(|q|dist(p,*q)).fold(f32::MAX,f32::min)*if contains(&body.poly,p){-1.}else{1.};
             let (a,z)=(axis[0],axis[32]);
             let root=if near(a)<near(z){a}else{z};
@@ -460,6 +597,13 @@ fn assemble(o:&Object3D)->Option<Solid>{
         1.+o.depth_zones[j]*(1.-u+j as f32)+o.depth_zones[j+1]*(u-j as f32)
     };
     let square=(1.-(0.65-o.roundness)*0.65).clamp(0.55,1.15);
+    let own:Vec<Mask>=if free{
+        let all:Vec<usize>=(0..o.anatomy.bones.len()).collect();
+        let main=carried(o,&shapes[torso],&all,None);
+        let trunk=o.anatomy.covered(&|p|contains(&shapes[torso].poly,p),shapes[torso].b,&all).into_iter().max_by(|a,b|a.1.total_cmp(&b.1)).map(|b|b.0);
+        let bits=|v:Vec<usize>|v.into_iter().map(|b|(1 as Mask)<<crate::anatomy::slot(b)).sum::<Mask>().max(1);
+        (0..shapes.len()).map(|i|bits(if i==torso{main.clone()}else{carried(o,&shapes[i],&all,trunk)})).collect()
+    }else{vec![]};
     let mut parts:Vec<Part>=vec![];
     let mut made:Vec<Option<usize>>=vec![None;shapes.len()];
     let mut taken=vec![false;side.shapes.len()];
@@ -604,12 +748,13 @@ fn assemble(o:&Object3D)->Option<Solid>{
             }
         }
         let mask=match g{
+            _ if free=>own[i],
             None=>ALL,
             Some(g @ 2..=5) if child && !quad=>1<<GROUPS[g][2],
-            Some(g)=>GROUPS[g].iter().map(|b|1u32<<b).sum(),
+            Some(g)=>GROUPS[g].iter().map(|b|(1 as Mask)<<b).sum(),
         };
         // Fingers and hands join the arm without a seam, like the drawn silhouette.
-        let label=if child && matches!(g,Some(2..=5)){parts[made[parent[i]].unwrap()].label}else{parts.len() as u16+1};
+        let label=if child && (matches!(g,Some(2..=5))||free&&s.axis.is_some()&&g!=Some(HEAD)){parts[made[parent[i]].unwrap()].label}else{parts.len() as u16+1};
         made[i]=Some(parts.len());
         parts.push(Part{piece:crate::paint::LINE+shapes[i].line as u32,verts:mesh.0,tris:mesh.1,mask,label,dark:false,bone:None,creases:vec![],axis:line});
     }
@@ -714,7 +859,7 @@ fn assemble(o:&Object3D)->Option<Solid>{
         }).collect());
     }
     // Joints sit in the middle of the limb, wherever the side view puts it.
-    for (g,list) in GROUPS.iter().enumerate(){
+    for (g,list) in GROUPS.iter().enumerate().filter(|_|!free){
         let Some(root)=order.iter().copied().find(|&i|group[i]==Some(g)) else{continue};
         let axis=&parts[made[root].unwrap()].axis;
         for &b in *list{
@@ -722,7 +867,9 @@ fn assemble(o:&Object3D)->Option<Solid>{
             pivots[b][2]=axis.iter().min_by(|a,b|dist([a[0],a[1]],p).total_cmp(&dist([b[0],b[1]],p))).map_or(0.,|q|q[2]);
         }
     }
-    Some(Solid{parts,details,pivots,ends:None,unit:1.})
+    let mut s=Solid{parts,details,pivots,ends:None,unit:1.,jump:0.27,tips:vec![],extra:vec![],arms:false,base:0,seats:vec![],fold:false};
+    if free{free_joints(o,&mut s);}
+    Some(s)
 }
 
 /// Depth buffer that also remembers which volume is in front.
@@ -774,13 +921,18 @@ impl Solid{
             }
             return out
         }
-        for i in 0..16{
+        for i in 0..self.pivots.len().min(if o.anatomy.free(){1}else{16}){
             let p=self.pivots[i];
             let r=euler(o.joint(i));
             let parent=if i==0{None}else if o.anatomy.active(){Some(crate::anatomy::PARENT[i])}
                 else{t.and_then(|t|t.bones[i].parent)};
             let base=parent.map_or_else(||o.global(cam),|j|out[j]);
             out.push(if i==0&&o.anatomy.active(){base}else{base.then(&Aff{m:r,t:sub(p,mv(&r,p))})});
+        }
+        if !self.extra.is_empty(){out.resize(self.pivots.len().max(pieces::BONES),Aff::id());}
+        for &(i,parent) in &self.extra{
+            let (p,r)=(self.pivots[i],euler(o.joint(i)));
+            out[i]=out[parent].then(&Aff{m:r,t:sub(p,mv(&r,p))});
         }
         out
     }
@@ -791,39 +943,53 @@ impl Solid{
         let go=|v:&Vec<V3>|v.iter().zip(&w).map(|(p,w)|w.apply(*p)).collect::<Vec<_>>();
         Some((go(&self.pivots),go(ends)))
     }
+    /// How what carries the bone of a part drawn apart is turned.
+    pub fn carrier(&self,o:&Object3D,cam:&Camera,i:usize)->Option<M3>{
+        let parent=self.extra.iter().find(|e|e.0==i)?.1;
+        Some(self.world(o,cam)[parent].m)
+    }
     /// Pivot and end of a bone on the sheet, inside the limb it moves.
     pub fn bone(&self,o:&Object3D,cam:&Camera,i:usize)->Option<(V3,V3)>{
         if let Some(ends)=&self.ends{
             let w=*self.world(o,cam).get(i)?;
             return Some((w.apply(self.pivots[i]),w.apply(ends[i])))
         }
+        if i>=self.pivots.len(){return None}
+        if i==0&&o.anatomy.free(){return None}
+        if i>=pieces::FIRST||!self.tips.is_empty()&&i>=self.base{
+            if !self.extra.iter().any(|e|e.0==i){return None}
+            let w=self.world(o,cam)[i];
+            return Some((w.apply(self.pivots[i]),w.apply(self.tips[i])))
+        }
         let mut end=*bones(o)?.1.get(i)?;
         let group=GROUPS.iter().find(|g|g.contains(&i))?;
         end[2]=self.pivots[if group.contains(&(i+1)){i+1}else{i}][2];
+        if self.arms&&pieces::WINGS.contains(&i){end=self.tips[i];}
         let w=self.world(o,cam)[i];
         Some((w.apply(self.pivots[i]),w.apply(end)))
     }
     /// Where a point carried by some bones goes on the sheet (with its depth).
-    fn placer<'a>(&'a self,o:&'a Object3D,cam:&'a Camera)->Option<impl Fn(u32,Option<usize>,V3)->V3+'a>{
+    fn placer<'a>(&'a self,o:&'a Object3D,cam:&'a Camera)->Option<impl Fn(Mask,Option<usize>,V3)->V3+'a>{
         let world=self.world(o,cam);
         let linked=self.ends.is_some();
         let (flat,ends)=if linked{(vec![],vec![])}else{bones(o)?};
         let rig=(!linked).then(||Rig::new(o,cam));
-        Some(move |mask:u32,bone:Option<usize>,p:V3|->V3{
+        Some(move |mask:Mask,bone:Option<usize>,p:V3|->V3{
             let q=if linked{world[bone.unwrap_or(0)].apply(p)}
             else if let (ALL,Some(rig))=(mask,&rig){rig.skin(p[0],p[1]).apply(p)}
             else if mask.count_ones()==1{world[mask.trailing_zeros() as usize].apply(p)}
             else{
                 let (mut sum,mut q)=(0.,[0.;3]);
-                for b in 0..16{
+                let apart=o.anatomy.free()||mask>>pieces::FIRST!=0||self.arms&&mask>>pieces::WINGS.start<<pieces::WINGS.start==mask&&mask>>pieces::WINGS.end==0;
+                for b in mask.trailing_zeros() as usize..128-mask.leading_zeros() as usize{
                     if mask>>b&1==0{continue}
-                    let d=seg_dist([p[0],p[1]],flat[b],ends[b]);
+                    let d=if apart{seg_dist3(p,self.pivots[b],self.tips[b])}else{seg_dist([p[0],p[1]],flat[b],ends[b])};
                     let w=1./(d*d+0.02).powi(3);
                     q=add(q,mul(world[b].apply(p),w));sum+=w;
                 }
                 mul(q,1./sum)
             };
-            let s=cam.project(q).unwrap_or(o.pos);
+            let s=cam.near(q);
             [s[0],s[1],q[2]]
         })
     }
@@ -861,7 +1027,17 @@ impl Solid{
             let pts:Vec<_>=line.iter().map(|(p,k)|{
                 let q=place(k.map_or(ALL,|k|self.parts[k].mask),k.and_then(|k|self.parts[k].bone),*p);
                 let (z,id)=r.look([q[0],q[1]]);
-                ([q[0],q[1]],q[2]<=z+unit*0.045 || k.is_none()&&id==0)
+                // Lines on a thin part show on the face that is turned this way.
+                let seen=k.is_none_or(|k|{
+                    let part=&self.parts[k];
+                    if part.piece<pieces::PART{return true}
+                    let face=sub(part.axis[1],part.axis[0]);
+                    let up=dot(sub(*p,part.axis[0]),face);
+                    if up.abs()<1e-4{return false}
+                    let n=sub(place(part.mask,None,add(*p,mul(face,0.1*up.signum()))),q);
+                    n[2]< -0.2*len(n)
+                });
+                ([q[0],q[1]],seen&&(q[2]<=z+unit*0.045 || k.is_none()&&id==0))
             }).collect();
             push_runs(&mut out,&pts,false,o.color,o.width);
         }
@@ -893,7 +1069,7 @@ impl Solid{
         }
         soften(&mut labels,N);
         clean(&mut labels,N,60);
-        trace(&mut out,&labels,&r,if linked{0.16}else{0.27}*unit,linked,o);
+        trace(&mut out,&labels,&r,self.jump*unit,linked,o);
         out
     }
 }

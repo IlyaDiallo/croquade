@@ -1,10 +1,11 @@
-// Colours laid on the volumes of the 2D → 3D workshop. A brush stroke is kept as
+// Colours laid on the volumes of the object workshop. A brush stroke is kept as
 // points on the model at rest; it is spread into fine parallel hairs that lie on the
 // surface, so it turns, bends and hides with the volume. Everything comes out as plain
 // strokes, like the rest of the drawing: pictures, GIF and video need nothing more.
 use crate::model::Stroke;
 use crate::obj3d::*;
 use crate::solid::{Raster,P2,bbox,contains,dist};
+use crate::texture::Texture;
 use serde::{Deserialize,Deserializer,Serialize,Serializer};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -72,6 +73,9 @@ pub struct Fill{
     pub piece:u32,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub line:Option<u32>,
+    /// Pattern laid instead of the colour, which is then its general tone.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub texture:Option<u16>,
 }
 #[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq)]
 pub struct Paint{
@@ -79,17 +83,38 @@ pub struct Paint{
     pub fills:Vec<Fill>,
     #[serde(default)]
     pub strokes:Vec<PaintStroke>,
+    /// Patterns taken from pictures.
+    #[serde(default,skip_serializing_if="Vec::is_empty",deserialize_with="read_textures")]
+    pub textures:Vec<Texture>,
+}
+fn read_textures<'a,D:Deserializer<'a>>(d:D)->Result<Vec<Texture>,D::Error>{
+    let v=Vec::<Texture>::deserialize(d)?;
+    if v.iter().all(Texture::valid){Ok(v)}else{Err(serde::de::Error::custom("texture incomplète"))}
 }
 impl Paint{
+    /// Nothing is painted (patterns may be waiting to be used).
     pub fn is_empty(&self)->bool{self.fills.is_empty()&&self.strokes.is_empty()}
+    pub fn is_blank(&self)->bool{self.is_empty()&&self.textures.is_empty()}
+    /// Takes the paint off, and keeps the patterns.
+    pub fn wash(&mut self){self.fills.clear();self.strokes.clear();}
+    pub fn drop_texture(&mut self,i:usize){
+        if i>=self.textures.len(){return}
+        self.textures.remove(i);
+        let i=i as u16;
+        self.fills.retain_mut(|f|match f.texture{
+            Some(t) if t==i=>false,
+            Some(t) if t>i=>{f.texture=Some(t-1);true}
+            _=>true
+        });
+    }
     pub fn clear(&mut self){*self=Self::default();}
     /// Gives a shape its colour, or takes it back.
-    pub fn fill(&mut self,piece:u32,line:Option<u32>,color:Option<[u8;4]>)->bool{
+    pub fn fill(&mut self,piece:u32,line:Option<u32>,color:Option<[u8;4]>,texture:Option<u16>)->bool{
         let same=|f:&Fill|f.line==line&&(line.is_some()||f.piece==piece);
-        let old=self.fills.iter().find(|f|same(f)).map(|f|f.color);
-        if old==color{return false}
+        let old=self.fills.iter().find(|f|same(f)).map(|f|(f.color,f.texture));
+        if old==color.map(|c|(c,texture)){return false}
         self.fills.retain(|f|!same(f));
-        if let Some(color)=color{self.fills.push(Fill{color,piece,line});}
+        if let Some(color)=color{self.fills.push(Fill{color,piece,line,texture});}
         true
     }
     pub fn each(&mut self,mut f:impl FnMut(&mut Dab)){
@@ -105,13 +130,22 @@ impl Paint{
     pub fn drop_piece(&mut self,k:usize){self.drop(k as u32,LINE);}
     /// A line of the front view was removed.
     pub fn drop_line(&mut self,i:usize){
-        self.drop(LINE+i as u32,u32::MAX);
+        self.drop(LINE+i as u32,crate::mouth::INSIDE);
         let i=i as u32;
         self.fills.retain_mut(|f|match f.line{
             Some(l) if l==i=>false,
             Some(l) if l>i=>{f.line=Some(l-1);true}
             _=>true
         });
+    }
+    /// A line of a part drawn apart was removed, or the whole part.
+    pub fn drop_part(&mut self,part:usize,line:Option<usize>){
+        use crate::solid::pieces::piece;
+        let (from,to)=(piece(part,0),piece(part+1,0));
+        if let Some(i)=line{return self.drop(piece(part,i),to)}
+        self.fills.retain(|f|!(from..to).contains(&f.piece));
+        for s in &mut self.strokes{s.pts.retain(|d|!(from..to).contains(&d.piece));}
+        self.strokes.retain(|s|!s.pts.is_empty());
     }
     /// Rubs brush strokes out around a point of the surface.
     pub fn erase(&mut self,p:V3,radius:f32)->bool{
@@ -142,6 +176,8 @@ pub struct Mesh{
     verts:Vec<V3>,
     tris:Vec<[u32;3]>,
     normal:Vec<V3>,
+    /// Direction of the surface at each point, smoothed.
+    soft:Vec<V3>,
     /// Volume of each triangle, then the piece and the group of each volume. Volumes of
     /// one group have no line between them.
     of:Vec<u32>,
@@ -202,7 +238,14 @@ impl Mesh{
             let hi=[0,1,2].map(|k|(a[k].max(b[k]).max(c[k])/cell).floor() as i32);
             for x in lo[0]..=hi[0]{for y in lo[1]..=hi[1]{for z in lo[2]..=hi[2]{grid.entry([x,y,z]).or_default().push(i as u32);}}}
         }
-        Self{key,verts,tris,normal,of,piece,group,grid,cell,details:vec![],sideways:false,relief:false}
+        let mut soft=vec![[0.;3];verts.len()];
+        for (t,n) in tris.iter().zip(&normal){for &i in t{soft[i as usize]=add(soft[i as usize],*n);}}
+        for _ in 0..3{
+            let old=soft.iter().map(|n|normalize(add(*n,[0.,0.,1e-9]))).collect::<Vec<_>>();
+            soft=old.clone();
+            for t in &tris{for k in 0..3{soft[t[k] as usize]=add(soft[t[k] as usize],mul(old[t[(k+1)%3] as usize],0.5));}}
+        }
+        Self{key,verts,soft,tris,normal,of,piece,group,grid,cell,details:vec![],sideways:false,relief:false}
     }
     fn tri(&self,i:u32)->[V3;3]{self.tris[i as usize].map(|v|self.verts[v as usize])}
     fn around(&self,p:V3,r:f32)->Vec<u32>{
@@ -226,6 +269,16 @@ impl Mesh{
     pub fn span(&self)->f32{self.cell*26.}
     pub fn part_of(&self,piece:u32)->Option<usize>{self.piece.iter().position(|&p|p==piece)}
     pub fn piece(&self,part:usize)->u32{self.piece[part]}
+    /// The volume of a piece closest to a point: a leg drawn once stands on both flanks.
+    fn part_at(&self,piece:u32,p:V3)->Option<usize>{
+        let mut all=self.piece.iter().enumerate().filter(|(_,&q)|q==piece).map(|v|v.0);
+        let first=all.next()?;
+        if all.next().is_none(){return Some(first)}
+        [1.,3.,8.].iter().find_map(|k|{
+            let list:Vec<u32>=self.around(p,self.cell*k).into_iter().filter(|&i|self.piece[self.of[i as usize] as usize]==piece).collect();
+            self.nearest(p,&list)
+        }).map_or(Some(first),|v|Some(self.of[v.0 as usize] as usize))
+    }
     pub fn group(&self,part:usize)->u32{self.group[part]}
     /// Every piece without a line between it and this one.
     pub fn pieces_with(&self,part:usize)->Vec<u32>{
@@ -242,7 +295,7 @@ impl Mesh{
     }
     /// Lays offsets (along, across) around a point on the surface, straight down onto it.
     fn lay(&self,d:&Dab,free:bool,dir:V3,size:f32,spots:&[P2])->Vec<Option<Stuck>>{
-        let part=self.part_of(d.piece);
+        let part=self.part_at(d.piece,d.p);
         let own=part.map(|k|self.group[k]);
         let mine=|i:u32|own.is_none_or(|g|self.group[self.of[i as usize] as usize]==g);
         let reach=size*0.62+self.cell*0.3;
@@ -344,16 +397,17 @@ fn mesh(o:&Object3D)->Option<Rc<Mesh>>{
             m.relief=true;m
         };
         if m.tris.is_empty(){return None}
-        m.sideways=o.link.as_ref().is_some_and(|l|l.sideways);
+        m.sideways=o.sideways()&&!m.relief;
         let used=|i:usize|m.piece.contains(&(LINE+i as u32))||o.link.as_ref().is_some_and(|l|l.piece_of(0,i).is_some());
-        let mut details:Vec<(u32,Vec<P2>)>=o.ink.iter().enumerate().filter(|(i,l)|closed(l)&&!used(*i)).map(|(i,l)|(i as u32,l.clone())).collect();
+        let ink=if m.sideways{crate::solid::profile::ink(o)}else{o.ink.clone()};
+        let mut details:Vec<(u32,Vec<P2>)>=ink.iter().enumerate().filter(|(i,l)|closed(l)&&!used(*i)).map(|(i,l)|(i as u32,l.clone())).collect();
         details.sort_by(|a,b|area(&b.1).total_cmp(&area(&a.1)));
         m.details=details;
         Some(Rc::new(m))
     })();
     CACHE.with(|c|{
         let mut c=c.borrow_mut();
-        if c.len()>24{c.clear();}
+        if c.len()>80{c.clear();}
         c.insert(key,m.clone());
     });
     m
@@ -382,15 +436,9 @@ pub fn view(o:&Object3D,cam:&Camera)->Option<Rc<View>>{
     serde_json::to_vec(&(o.pos,o.depth,o.size,o.rot,o.stretch,&o.joints,o.face.mouth_open,cam)).ok()?.hash(&mut h);
     let key=h.finish();
     if let Some(v)=CACHE.with(|c|c.borrow().iter().find(|v|v.0==key).map(|v|v.1.clone())){return Some(v)}
-    let mesh=mesh(o)?;
-    // Sketches seen straight on are drawn exactly as they were on paper: no perspective
-    // on the volume either, so that colours stay inside the lines.
-    let plain=mesh.relief&&o.rot[0]==0.&&o.rot[1]==0.&&(o.rot[2]==0.&&o.joints.iter().all(|j|*j==[0.;3])
-        ||mesh.relief&&o.anatomy.active()&&o.joints.iter().all(|j|j[0]==0.&&j[1]==0.));
-    let screen=if plain{crate::ink::paper_pose(o,cam,&mesh.verts)}else if mesh.relief{crate::ink::relief_pose(o,cam,&mesh.verts)}else{crate::solid::build(o)?.pose(o,cam)?};
-    let z=-o.depth.min(cam.dist()-20.);
-    let c=cam.unproject(o.pos,z);
-    let near=cam.project(add(c,[1.,0.,0.])).map_or(1.,|p|dist(p,o.pos));
+    let (mesh,screen)=stand(o,cam)?;
+    let c=o.global(cam).t;
+    let near=cam.scale(c[2]);
     let scale=o.size*(o.stretch[0]*o.stretch[1]).max(0.01).sqrt()*near;
     let v=Rc::new(View::new(mesh,screen,scale));
     CACHE.with(|c|{
@@ -399,6 +447,43 @@ pub fn view(o:&Object3D,cam:&Camera)->Option<Rc<View>>{
         c.push((key,v.clone()));
     });
     Some(v)
+}
+
+/// Every point of the surface on the sheet, with its depth.
+pub fn placed(o:&Object3D,cam:&Camera)->Option<Vec<V3>>{Some(stand(o,cam)?.1)}
+
+fn stand(o:&Object3D,cam:&Camera)->Option<(Rc<Mesh>,Vec<V3>)>{
+    let mesh=mesh(o)?;
+    // Sketches seen straight on are drawn exactly as they were on paper: no perspective
+    // on the volume either, so that colours stay inside the lines.
+    let plain=mesh.relief&&cam.straight()&&o.rot[0]==0.&&o.rot[1]==0.&&(o.rot[2]==0.&&o.joints.iter().all(|j|*j==[0.;3])
+        ||mesh.relief&&o.anatomy.active()&&o.joints.iter().all(|j|j[0]==0.&&j[1]==0.));
+    let screen=if plain{crate::ink::paper_pose(o,cam,&mesh.verts)}else if mesh.relief{crate::ink::relief_pose(o,cam,&mesh.verts)}else{crate::solid::build(o)?.pose(o,cam)?};
+    Some((mesh,screen))
+}
+
+/// The shape of a model on the sheet, as flat bands of one colour.
+pub fn silhouette(o:&Object3D,cam:&Camera,color:[u8;4])->Vec<Stroke>{
+    const STEP:usize=3;
+    let Some(v)=view(o,cam) else{return vec![]};
+    let r=&v.raster;
+    let mut out=vec![];
+    for y in (0..N-STEP).step_by(STEP){
+        let row=(y+STEP/2)*N;
+        let mut from=None;
+        for x in 0..N{
+            let hit=r.id[row+x]!=0;
+            if hit&&from.is_none(){from=Some(x);}
+            if let (false,Some(a))=(hit,from){
+                let at=|x:f32,y:f32|[r.lo[0]+x/r.scale,r.lo[1]+y/r.scale];
+                // A little overlap, so that no line shows between two bands.
+                let (l,h,t,b)=(a as f32-0.5,x as f32-0.5,y as f32-0.8,(y+STEP) as f32+0.3);
+                out.push(Stroke{pts:vec![at(l,t),at(h,t),at(h,b),at(l,b)],color,width:0.});
+                from=None;
+            }
+        }
+    }
+    out
 }
 
 impl View{
@@ -429,13 +514,21 @@ impl View{
         let tri=id-1;
         Some(Hit{p:self.rest(tri,q),part:self.mesh.of[tri as usize] as usize,tri})
     }
+    /// Where a place of the front (or of the middle, between both flanks) stands on the sheet.
+    pub fn spot(&self,p:P2)->Option<P2>{
+        let near=|back:bool|self.mesh.verts.iter().zip(&self.screen).filter(|(v,_)|(v[2]>0.)==back)
+            .min_by(|a,b|dist([a.0[0],a.0[1]],p).total_cmp(&dist([b.0[0],b.0[1]],p))).map(|v|[v.1[0],v.1[1]]);
+        match (near(false),near(true).filter(|_|self.mesh.sideways)){(Some(a),Some(b))=>Some([(a[0]+b[0])*0.5,(a[1]+b[1])*0.5]),(a,b)=>a.or(b)}
+    }
     fn seen(&self,q:V3)->bool{
         let (z,id)=self.raster.look([q[0],q[1]]);
         id==0||q[2]<=z+self.eps
     }
-    pub fn render(&self,paint:&Paint)->Vec<Stroke>{
+    pub fn render(&self,paint:&Paint)->Vec<Stroke>{self.render_at(paint,190.)}
+    /// `grain`: how many squares of a pattern fit across the model.
+    pub fn render_at(&self,paint:&Paint,grain:f32)->Vec<Stroke>{
         let mut out=vec![];
-        self.fills(paint,&mut out);
+        self.fills(paint,grain,&mut out);
         let mut rng=0u32;
         for s in &paint.strokes{
             for h in hairs(&self.mesh,s).iter(){
@@ -481,8 +574,111 @@ impl View{
         }
         push_runs(out,&line,false,h.color,width);
     }
+    /// Flat shapes and lines of the front of the model (or of both flanks), laid on its surface.
+    pub fn decal(&self,flats:&[(Vec<P2>,[u8;4])],lines:&[Vec<P2>],ink:[u8;4],width:f32)->[Vec<Stroke>;2]{
+        let mut out=[vec![],vec![]];
+        let m=&self.mesh;
+        let b=flats.iter().map(|f|&f.0).chain(lines).fold([f32::MAX,f32::MAX,f32::MIN,f32::MIN],|b,l|{let q=bbox(l);[b[0].min(q[0]),b[1].min(q[1]),b[2].max(q[2]),b[3].max(q[3])]});
+        if b[0]>b[2]{return out}
+        let near:Vec<(u32,[P2;3],[f32;4],[f32;3])>=(0..m.tris.len() as u32).filter_map(|i|{
+            let t=m.tri(i);
+            let q=t.map(|p|[p[0],p[1]]);
+            let k=bbox(&q);
+            (k[0]<=b[2]&&k[2]>=b[0]&&k[1]<=b[3]&&k[3]>=b[1]).then_some((i,q,k,t.map(|p|p[2])))
+        }).collect();
+        // A place on one flank.
+        let on=|p:P2,side:f32|->Option<(V3,bool)>{
+            let mut best:Option<(f32,Stuck)>=None;
+            for (i,q,k,z) in &near{
+                if p[0]<k[0]||p[0]>k[2]||p[1]<k[1]||p[1]>k[3]{continue}
+                let w=weights(p,*q);
+                if w.iter().any(|w|*w< -1e-3){continue}
+                let z=(w[0]*z[0]+w[1]*z[1]+w[2]*z[2])*side;
+                if z<=0.&&m.sideways||best.is_some_and(|b|b.0>=z){continue}
+                best=Some((z,Stuck{tri:*i,w}));
+            }
+            Some(self.at(best?.1))
+        };
+        // Where a flank ends in front of a place that is beyond the face.
+        let edge=|p:P2,side:f32|->Option<V3>{
+            if !m.sideways{return None}
+            let (mut out,mut hit)=(p,[b[0],p[1]]);
+            let mut v=on(hit,side)?;
+            for _ in 0..12{
+                let mid=[(out[0]+hit[0])*0.5,p[1]];
+                if let Some(q)=on(mid,side){hit=mid;v=q;}else{out=mid;}
+            }
+            Some(v.0)
+        };
+        // The front of the face, between both flanks, is seen when the far one is ahead of the near one.
+        let ahead=|p:P2|->Option<[V3;2]>{Some([edge(p,-1.)?,edge(p,1.)?])};
+        let open=|a:[V3;2],up:P2|(a[1][0]-a[0][0])*up[1]-(a[1][1]-a[0][1])*up[0]< -0.3*(up[0].hypot(up[1]));
+        let front=m.sideways&&{
+            let (y,h)=((b[1]+b[3])*0.5,((b[3]-b[1])*0.2).max(0.02));
+            match (ahead([b[2],y]),ahead([b[2],y+h])){(Some(a),Some(c))=>open(a,[c[0][0]-a[0][0],c[0][1]-a[0][1]]),_=>false}
+        };
+        let lap=(width*0.2).clamp(0.05,0.4);
+        let grown=|q:[P2;4]|{
+            // A little overlap, so that no line shows between two cells.
+            let (a,b)=if dist(q[0],q[1])>dist(q[3],q[2]){(q[0],q[1])}else{(q[3],q[2])};
+            let d=dist(a,b).max(1e-3);
+            let across=[(b[0]-a[0])/d*lap*0.5,(b[1]-a[1])/d*lap*0.5];
+            let side=if (q[3][0]-q[0][0])*-across[1]+(q[3][1]-q[0][1])*across[0]<0.{-2.}else{2.};
+            let up=[-across[1]*side,across[0]*side];
+            q.iter().zip([[-1.,-1.],[1.,-1.],[1.,1.],[-1.,1.]]).map(|(p,s)|[0,1].map(|k|p[k]+across[k]*s[0]+up[k]*s[1])).collect::<Vec<P2>>()
+        };
+        for (l,color) in flats{
+            let b=bbox(l);
+            let tall=(b[3]-b[1])*self.scale;
+            let rows=((tall/1.1).ceil() as usize).clamp(6,56);
+            let cells=crate::mouth::cells(l,rows);
+            for side in if m.sideways{&[-1.,1.][..]}else{&[-1.][..]}{
+                let side=*side;
+                for c in &cells{
+                    let here=c.map(|p|on(p,side));
+                    let beyond=here.iter().any(|h|h.is_none());
+                    if here.iter().all(|h|h.is_none()){continue}
+                    let Some(q)=(0..4).map(|k|here[k].or_else(||edge(c[k],side).map(|v|(v,true)))).collect::<Option<Vec<_>>>() else{continue};
+                    if q.iter().filter(|q|q.1).count()>2&&q.iter().all(|q|self.seen(q.0)){
+                        let q:Vec<P2>=q.iter().map(|q|[q.0[0],q.0[1]]).collect();
+                        if dist(q[0],q[1])+dist(q[2],q[3])>0.02{out[0].push(Stroke{pts:grown([q[0],q[1],q[2],q[3]]),color:*color,width:-1.});}
+                    }
+                    if !beyond||!front||side>0.{continue}
+                    if let (Some(a),Some(d))=(ahead([c[1][0].max(c[2][0]),c[0][1]]),ahead([c[1][0].max(c[2][0]),c[3][1]])){
+                        if [a,d].iter().flatten().all(|q|self.seen(*q)){
+                            let p=|v:V3|[v[0],v[1]];
+                            out[0].push(Stroke{pts:grown([p(a[0]),p(a[1]),p(d[1]),p(d[0])]),color:*color,width:-1.});
+                        }
+                    }
+                }
+            }
+        }
+        for l in lines{
+            let n=((l.windows(2).map(|w|dist(w[0],w[1])).sum::<f32>()*self.scale/2.5).ceil() as usize).clamp(12,240);
+            let pts=crate::solid::resample(l,n);
+            for side in if m.sideways{&[-1.,1.][..]}else{&[-1.][..]}{
+                let mut run:Vec<(P2,bool)>=vec![];
+                let mut inside=true;
+                for p in &pts{
+                    if let Some((q,ok))=on(*p,*side){
+                        if !inside{run.push(([0.;2],false));}
+                        run.push(([q[0],q[1]],ok&&self.seen(q)));inside=true;
+                    }else if inside{
+                        // As far as the middle of the face, where the other flank takes over.
+                        inside=false;
+                        if let Some(q)=edge(*p,*side){run.push(([q[0],q[1]],self.seen(q)));}
+                        if let Some([a,c])=ahead(*p).filter(|_|front&&*side<0.){
+                            if self.seen(a)&&self.seen(c){run.push(([c[0],c[1]],true));}
+                        }
+                    }
+                }
+                push_runs(&mut out[1],&run,false,ink,width);
+            }
+        }
+        out
+    }
     /// Flat colours, laid as touching horizontal lines.
-    fn fills(&self,paint:&Paint,out:&mut Vec<Stroke>){
+    fn fills(&self,paint:&Paint,grain:f32,out:&mut Vec<Stroke>){
         if paint.fills.is_empty(){return}
         let (m,r)=(&self.mesh,&self.raster);
         let base:HashMap<u32,usize>=paint.fills.iter().enumerate().filter(|(_,f)|f.line.is_none()).map(|(i,f)|(f.piece,i)).collect();
@@ -490,10 +686,11 @@ impl View{
         // Details, largest first, with the triangles they may touch.
         let details:Vec<(usize,&Vec<P2>,[f32;4],Vec<bool>)>=m.details.iter().filter_map(|(l,line)|{
             let i=paint.fills.iter().position(|f|f.line==Some(*l))?;
-            let part=m.part_of(paint.fills[i].piece)?;
+            let own:Vec<u32>=m.piece.iter().zip(&m.group).filter(|(p,_)|**p==paint.fills[i].piece).map(|v|*v.1).collect();
+            if own.is_empty(){return None}
             let b=bbox(line);
             let near=(0..m.tris.len()).map(|t|{
-                if m.group[m.of[t] as usize]!=m.group[part]||!m.sideways&&m.normal[t][2]>0.{return false}
+                if !own.contains(&m.group[m.of[t] as usize])||!m.sideways&&m.normal[t][2]>0.{return false}
                 let q=bbox(&m.tri(t as u32).map(|p|[p[0],p[1]]));
                 q[0]<=b[2]&&q[2]>=b[0]&&q[1]<=b[3]&&q[3]>=b[1]
             }).collect();
@@ -505,23 +702,25 @@ impl View{
         // and below by what they stick out.
         let width=step as f32*cell*1.15+1.1;
         let margin=((width*0.5-0.9)/cell).round().max(0.) as usize;
+        // What a pixel is painted with: a detail, or else the shape it is on.
+        let code=|x:usize,y:usize,id:u32|->usize{
+            let t=id as usize-1;
+            let mut c=base[m.of[t] as usize];
+            let mut rest=None;
+            for (i,line,b,near) in &details{
+                if !near[t]{continue}
+                let p=*rest.get_or_insert_with(||self.rest(id-1,[r.lo[0]+x as f32*cell,r.lo[1]+y as f32*cell]));
+                if p[0]>=b[0]&&p[0]<=b[2]&&p[1]>=b[1]&&p[1]<=b[3]&&contains(line,[p[0],p[1]]){c=*i;}
+            }
+            c
+        };
         for y in (step/2..N).step_by(step){
             let sy=r.lo[1]+y as f32*cell;
             let mut from=0;let mut now=0;
             for x in 0..=N{
                 let mut id=if x<N{r.id[y*N+x]}else{0};
                 if id>0&&(y<margin||y+margin>=N||r.id[(y-margin)*N+x]==0||r.id[(y+margin)*N+x]==0){id=0;}
-                let mut c=0;
-                if id>0{
-                    let t=id as usize-1;
-                    c=base[m.of[t] as usize];
-                    let mut rest=None;
-                    for (i,line,b,near) in &details{
-                        if !near[t]{continue}
-                        let p=*rest.get_or_insert_with(||self.rest(id-1,[r.lo[0]+x as f32*cell,sy]));
-                        if p[0]>=b[0]&&p[0]<=b[2]&&p[1]>=b[1]&&p[1]<=b[3]&&contains(line,[p[0],p[1]]){c=*i;}
-                    }
-                }
+                let c=if id>0{code(x,y,id)}else{0};
                 let differs=match (now,c){(0,0)=>false,(0,_)|(_,0)=>true,(a,b)=>paint.fills[a-1].color!=paint.fills[b-1].color};
                 if !differs{continue}
                 if now>0{
@@ -530,9 +729,40 @@ impl View{
                     let color=paint.fills[now-1].color;
                     let pts=if b-a>width*0.6{vec![[a+inset,sy],[b-inset,sy]]}else{vec![[(a+b)*0.5,sy]]};
                     let width=if pts.len()==1{(b-a).max(cell)}else{width};
-                    out.push(Stroke{pts,color,width});
+                    // No crumbs of the mouth between two teeth.
+                    let crumb=b-a<1.2&&(crate::mouth::INSIDE..crate::solid::pieces::PART).contains(&paint.fills[now-1].piece);
+                    if !crumb{out.push(Stroke{pts,color,width});}
                 }
                 from=x;now=c;
+            }
+        }
+        // Patterns over their general tone, as small squares in the colours of the picture.
+        if paint.fills.iter().all(|f|f.texture.is_none()){return}
+        let least=if grain>200.{0f32}else{1.4};
+        let block=((least.max(N as f32*cell/grain)/cell).round() as usize).max(2);
+        let wide=block as f32*cell/self.scale;
+        for y in (0..N-block).step_by(block){
+            let mut run:Option<(usize,[u8;4])>=None;
+            for x in (0..N).step_by(block){
+                let (cx,cy)=(x+block/2,y+block/2);
+                let id=if cx<N{r.id[cy*N+cx]}else{0};
+                let ink=(id>0).then(||code(cx,cy,id)).filter(|&c|c>0)
+                    .and_then(|c|paint.textures.get(paint.fills[c-1].texture? as usize)).map(|t|{
+                        let p=self.rest(id-1,[r.lo[0]+cx as f32*cell,r.lo[1]+cy as f32*cell]);
+                        // Laid from the front, and from the side or from above where it would smear.
+                        let t3=m.tris[id as usize-1];
+                        let w=weights([r.lo[0]+cx as f32*cell,r.lo[1]+cy as f32*cell],t3.map(|i|{let p=self.screen[i as usize];[p[0],p[1]]})).map(|w|w.clamp(0.,1.));
+                        let n=normalize(add(mul(m.soft[t3[0] as usize],w[0]),add(mul(m.soft[t3[1] as usize],w[1]),mul(m.soft[t3[2] as usize],w[2]+1e-6))));
+                        let q=if n[2].abs()>0.45{[p[0],p[1]]}else if n[0].abs()>n[1].abs(){[p[2],p[1]]}else{[p[0],p[2]]};
+                        t.at(q,wide)
+                    });
+                if run.map(|r|r.1)==ink{continue}
+                if let Some((from,color))=run{
+                    let (l,t)=(r.lo[0]+from as f32*cell-0.15,r.lo[1]+y as f32*cell-0.15);
+                    let (h,b)=(r.lo[0]+x as f32*cell+0.15,r.lo[1]+(y+block) as f32*cell+0.15);
+                    out.push(Stroke{pts:vec![[l,t],[h,t],[h,b],[l,b]],color,width:0.});
+                }
+                run=ink.map(|c|(x,c));
             }
         }
     }
@@ -540,8 +770,9 @@ impl View{
 
 /// The paint of an object, under its lines.
 pub fn render(o:&Object3D,cam:&Camera)->Vec<Stroke>{
-    if o.paint.is_empty(){return vec![]}
-    view(o,cam).map_or(vec![],|v|v.render(&o.paint))
+    let paint=crate::mouth::colours(o,&o.paint);
+    if paint.is_empty(){return vec![]}
+    view(o,cam).map_or(vec![],|v|v.render(&paint))
 }
 
 /// A fine line of colour stuck to the surface.
@@ -744,7 +975,7 @@ pub fn sample(brush:u8,color:[u8;4],w:f32,h:f32,size:f32)->Vec<Stroke>{
     let size=size/K;
     let reach=(w/K-size)*0.5;
     let pts=(0..=36).map(|i|{let u=i as f32/18.-1.;Dab::new([u*reach,(u*3.1).sin()*(h/K-size).max(0.)*0.36,0.],0)}).collect();
-    let paint=Paint{fills:vec![],strokes:vec![PaintStroke{brush,color,size,free:false,from:0.,total:0.,pts}]};
+    let paint=Paint{fills:vec![],textures:vec![],strokes:vec![PaintStroke{brush,color,size,free:false,from:0.,total:0.,pts}]};
     let mut v=PAPER.with(|p|p.render(&paint));
     for s in &mut v{s.width*=K;for p in &mut s.pts{*p=[p[0]*K+w*0.5,p[1]*K+h*0.5];}}
     v

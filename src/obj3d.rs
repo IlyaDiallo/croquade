@@ -179,7 +179,8 @@ impl Aff {
 
 // ---------------------------------------------------------------- camera
 
-/// The camera of a storyboard panel: a pinhole looking straight into the sheet.
+/// The camera of a storyboard panel. Untouched, it looks straight into the sheet; it can
+/// turn around the middle of the ground, rise, and slide.
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 pub struct Camera {
@@ -188,19 +189,99 @@ pub struct Camera {
     /// Height of the horizon line on the sheet.
     pub horizon: f32,
     pub show_horizon: bool,
+    /// Turned around the vertical, and raised above the ground (radians).
+    pub yaw: f32,
+    pub pitch: f32,
+    /// The scene slid to the right, down, and away.
+    pub shift: V3,
+    /// Height of the ground in the world (none: made before scenes had one).
+    pub ground: Option<f32>,
+    /// The ground is part of the picture.
+    pub ground_line: bool,
+    /// Models hide what is behind them.
+    pub opaque: bool,
+    /// The picture enlarged around the middle of the sheet, without changing the perspective.
+    pub zoom: f32,
+    /// The farther things are, the more they melt into it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fog: Option<crate::haze::Fog>,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Self {
-            focal_mm: 35.0,
-            horizon: CANVAS_H * 0.5,
-            show_horizon: false,
-        }
+        Self::PLAIN
     }
 }
 
 impl Camera {
+    pub const PLAIN: Self = Self {
+        focal_mm: 35.0,
+        horizon: CANVAS_H * 0.5,
+        show_horizon: false,
+        yaw: 0.0,
+        pitch: 0.0,
+        shift: [0.0; 3],
+        ground: None,
+        ground_line: false,
+        opaque: false,
+        zoom: 1.0,
+        fog: None,
+    };
+    /// The camera of a new case: the eye level with the ground, which is seen as a line.
+    pub fn stage() -> Self {
+        let g = crate::stage::GROUND;
+        Self { horizon: g, ground: Some(g), ground_line: true, opaque: true, ..Default::default() }
+    }
+    pub fn straight(&self) -> bool {
+        self.yaw == 0.0 && self.pitch == 0.0
+    }
+    /// From the world to what the eye sees: x right, y down, z away from the sheet.
+    pub fn view(&self) -> Aff {
+        if self.straight() {
+            return Aff { m: ident(), t: self.shift };
+        }
+        let p = [CANVAS_W * 0.5, self.ground.unwrap_or(self.horizon), 0.0];
+        let m = mm(&rot_x(self.pitch), &rot_y(self.yaw));
+        Aff { m, t: add(sub(p, mv(&m, p)), self.shift) }
+    }
+    /// A point of the world on the sheet.
+    pub fn see(&self, world: V3) -> Option<[f32; 2]> {
+        self.project(self.view().apply(world))
+    }
+    /// Like `project`, for points that may have slipped behind the eye.
+    pub fn near(&self, x: V3) -> [f32; 2] {
+        let d = self.dist();
+        let k = d / (d + x[2]).max(d * 0.05);
+        self.enlarge([CANVAS_W * 0.5 + (x[0] - CANVAS_W * 0.5) * k, self.horizon + (x[1] - self.horizon) * k])
+    }
+    /// Between two cameras.
+    pub fn mix(&self, b: &Camera, t: f32) -> Camera {
+        let m = |a: f32, b: f32| a + (b - a) * t;
+        let turn = (b.yaw - self.yaw + PI).rem_euclid(TAU) - PI;
+        Camera {
+            focal_mm: m(self.focal_mm, b.focal_mm),
+            horizon: m(self.horizon, b.horizon),
+            yaw: self.yaw + turn * t,
+            pitch: m(self.pitch, b.pitch),
+            shift: [0, 1, 2].map(|k| m(self.shift[k], b.shift[k])),
+            // Even steps for the eye: each image enlarges as much as the one before.
+            zoom: self.zoom * (b.zoom / self.zoom).powf(t),
+            fog: crate::haze::Fog::mix(self.fog, b.fog, t),
+            ..*self
+        }
+    }
+    /// The zoom, for a point of the picture.
+    pub fn enlarge(&self, p: [f32; 2]) -> [f32; 2] {
+        if self.zoom == 1.0 {
+            return p;
+        }
+        let c = [CANVAS_W * 0.5, CANVAS_H * 0.5];
+        [0, 1].map(|i| c[i] + (p[i] - c[i]) * self.zoom)
+    }
+    /// How big things look at depth `z`, compared with the world.
+    pub fn scale(&self, z: f32) -> f32 {
+        self.zoom * self.dist() / (self.dist() + z).max(1.0)
+    }
     /// Distance from the eye to the sheet, in sheet pixels (36 mm wide film).
     pub fn dist(&self) -> f32 {
         CANVAS_W * 0.5 * self.focal_mm.max(5.0) / 18.0
@@ -215,15 +296,17 @@ impl Camera {
             return None;
         }
         let k = d / w;
-        Some([
+        Some(self.enlarge([
             CANVAS_W * 0.5 + (x[0] - CANVAS_W * 0.5) * k,
             self.horizon + (x[1] - self.horizon) * k,
-        ])
+        ]))
     }
     /// The point at depth `z` that is seen at `p` on the sheet.
     pub fn unproject(&self, p: [f32; 2], z: f32) -> V3 {
         let d = self.dist();
         let k = (d + z) / d;
+        let c = [CANVAS_W * 0.5, CANVAS_H * 0.5];
+        let p = [0, 1].map(|i| c[i] + (p[i] - c[i]) / self.zoom);
         [
             CANVAS_W * 0.5 + (p[0] - CANVAS_W * 0.5) * k,
             self.horizon + (p[1] - self.horizon) * k,
@@ -304,7 +387,7 @@ impl Template {
 
 #[path="atelier.rs"]
 mod atelier;
-pub const CATEGORIES: [&str;3] = ["Personnages","Dinosaures","Formes"];
+pub const CATEGORIES: [&str;1] = ["Personnages"];
 /// Builds a template part by part.
 struct Bld {
     bones: Vec<BoneDef>,
@@ -2039,6 +2122,9 @@ pub fn builtin_templates() -> &'static [Template] {
 static LOADED: RwLock<Vec<&'static Template>> = RwLock::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Category of the objects that the person removed: only the films that use them see them.
+pub const REMOVED: &str = "Supprimés";
+
 /// Replaces the models read from the library folder.
 pub fn set_loaded(list: Vec<Template>) {
     let kept: Vec<&'static Template> = list.into_iter().map(|t| &*Box::leak(Box::new(t))).collect();
@@ -2057,9 +2143,8 @@ pub fn templates() -> Vec<&'static Template> {
         }
     }
     v.retain(|t| match t.category{
+        REMOVED=>false,
         "Personnages"=>t.id=="studio_adulte",
-        "Dinosaures"=>t.id!="pteranodon",
-        "Formes"=>true,
         _=>!builtin_templates().iter().any(|b|b.id==t.id),
     });
     v
@@ -2075,6 +2160,11 @@ pub fn find(id: &str) -> Option<&'static Template> {
         .or_else(|| builtin_templates().iter().find(|t| t.id == id))
 }
 
+/// The models drawn by the app itself, shown or not: old films still use them.
+#[cfg(test)]
+pub fn shelf()->Vec<&'static Template>{
+    builtin_templates().iter().filter(|t|match t.category{"Personnages"=>t.id=="studio_adulte","Dinosaures"=>t.id!="pteranodon",c=>c=="Formes"}).collect()
+}
 /// Categories in library order: the usual ones, then any new ones from the library folder.
 pub fn categories() -> Vec<&'static str> {
     let mut c: Vec<&'static str> = CATEGORIES.to_vec();
@@ -2237,11 +2327,26 @@ pub struct Object3D {
     pub ink: crate::sketch::Lines,
     #[serde(default)]
     pub profile: crate::sketch::Lines,
+    /// The main drawing (`ink`) is a profile, and `profile` its front view.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub side: Option<crate::solid::profile::FromSide>,
+    /// The wings drawn apart are folded along the body.
+    #[serde(default,skip_serializing_if="std::ops::Not::not")]
+    pub folded: bool,
+    /// Middle and scale of the main drawing on the page where it was made.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub sheet: Option<[f32;3]>,
+    /// The mouth made in the workshop, with a shape for each sound (see mouth.rs).
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub mouth: Option<crate::mouth::Mouth>,
+    /// The sound it is making.
+    #[serde(default,skip_serializing_if="crate::mouth::quiet")]
+    pub say: u8,
     /// Set when the drawing comes from a model of the library.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub link: Option<crate::transfer::Link>,
     /// Colours laid on the volumes in the workshop.
-    #[serde(default,skip_serializing_if="crate::paint::Paint::is_empty")]
+    #[serde(default,skip_serializing_if="crate::paint::Paint::is_blank")]
     pub paint: crate::paint::Paint,
     #[serde(default)]
     pub depth_zones: [f32;3],
@@ -2256,10 +2361,14 @@ pub struct Object3D {
     #[serde(default)]
     pub style: atelier::Style,
     pub template: String,
-    /// Where the object's centre is seen on the sheet.
+    /// Where the object's centre is in the world: from left to right, and down. It is also
+    /// its place on the sheet, as long as the camera and the depth are untouched.
     pub pos: [f32; 2],
-    /// Toward the camera (+) / away from it (-), in sheet pixels.
+    /// Toward the front (+) / the back (-) of the scene.
     pub depth: f32,
+    /// Stands on the ground, and goes back to it after every change.
+    #[serde(default)]
+    pub grounded: bool,
     /// Sheet pixels per model unit (at the depth of the sheet).
     pub size: f32,
     /// [turn, tilt forward/back, lean] in radians.
@@ -2289,6 +2398,7 @@ impl Object3D {
             saved.pos = pos;
             saved.uid = 0;
             saved.depth = 0.;
+            saved.grounded = false;
             return saved;
         }
         Self {
@@ -2296,11 +2406,12 @@ impl Object3D {
             look: None,
             template: t.id.to_string(),
             style:atelier::preset(t.id),
-            anatomy:Default::default(),brush:0,model_name:String::new(),ink:vec![], profile:vec![], link:None, paint:Default::default(), profile_strength:None, depth_zones:[0.;3], roundness:0.,
+            anatomy:Default::default(),brush:0,model_name:String::new(),ink:vec![], profile:vec![], side:None, folded:false, sheet:None, mouth:None, say:0, link:None, paint:Default::default(), profile_strength:None, depth_zones:[0.;3], roundness:0.,
             shape: Vec::new(),
             blank_face: t.id=="studio_adulte",
             pos,
             depth: 0.0,
+            grounded: false,
             size: t.default_size,
             rot: t.default_rot,
             stretch: [1.0, 1.0, 1.0],
@@ -2410,7 +2521,7 @@ impl Object3D {
         let n_model = t.parts.len();
         for &i in group {
             let (Some((p, _)), Some(wp)) = (parts.get(i), posed.get(i)) else { continue };
-            let k = (cam.dist() + wp.c[2]) / cam.dist();
+            let k = 1.0 / cam.scale(wp.c[2]);
             let to_model = inverse(&self.bone_to_sheet(t, p.bone, cam).m);
             let d = mv(&to_model, [delta[0] * k, delta[1] * k, 0.0]);
             if i >= n_model {
@@ -2503,7 +2614,7 @@ impl Object3D {
                 (parts[near.1].0.bone, near.2)
             }
         };
-        let kz = (cam.dist() + z) / cam.dist();
+        let kz = 1.0 / cam.scale(z);
         let center = cam.unproject(c, z);
         let (ra, rb) = (a * kz, b * kz);
         let world = mm(&rot_z(angle), &diag([ra, rb, rb.min(ra)]));
@@ -2540,7 +2651,6 @@ impl Object3D {
         };
         let parts = self.parts(t);
         let id = self.added.iter().map(|a| a.garment).max().unwrap_or(0) + 1;
-        let d = cam.dist();
         let mut pieces = Vec::new();
         // only the model's own volumes: a garment goes on the body, not on other garments
         for (i, wp) in posed.iter().enumerate().take(t.parts.len()) {
@@ -2552,7 +2662,7 @@ impl Object3D {
             if !inside_outline(outline, c2) {
                 continue;
             }
-            let k = d / (d + wp.c[2]).max(1.0);
+            let k = cam.scale(wp.c[2]);
             // the volume's length axis (if it is long), and across it on the sheet
             let mut order = [0usize, 1, 2];
             order.sort_by(|&a, &b| p.radii[b].total_cmp(&p.radii[a]));
@@ -2642,7 +2752,7 @@ impl Object3D {
     pub fn hit(&self, p: [f32; 2], cam: &Camera) -> Option<(usize, V3)> {
         let parts = self.pose(cam)?;
         let eye = cam.eye();
-        let d = normalize(sub([p[0], p[1], 0.0], eye));
+        let d = normalize(sub(cam.unproject(p, 0.0), eye));
         let mut best: Option<(f32, usize, V3)> = None;
         for (i, wp) in parts.iter().enumerate().filter(|(_, wp)| wp.active) {
             if let Some((t, q)) = wp.ray(eye, d) {
@@ -2689,6 +2799,19 @@ impl Object3D {
         self.joints[i] = v;
     }
 
+    /// The joints that the person can move, with their names.
+    pub fn joint_names(&self)->Vec<(usize,String)>{
+        if self.anatomy.free()&&self.link.is_none(){return self.anatomy.joints()}
+        self.template().map_or(vec![],|t|t.bones.iter().enumerate().skip(1).map(|(i,b)|(i,if self.anatomy.active(){self.anatomy.label(i,b.name)}else{b.name}.to_string())).collect())
+    }
+    /// Turned to zero, it is seen from its side (four-legged sketches always were).
+    pub fn sideways(&self)->bool{
+        self.link.as_ref().map_or(self.side.is_some()||!self.ink.is_empty()&&self.anatomy.kind==2,|l|l.sideways)
+    }
+    pub fn place(&self) -> V3 {
+        [self.pos[0], self.pos[1], -self.depth]
+    }
+
     pub fn global(&self, cam: &Camera) -> Aff {
         let s = [
             self.stretch[0].max(0.05),
@@ -2699,11 +2822,10 @@ impl Object3D {
         let flip = diag([1.0, -1.0, 1.0]);
         let m = mm(&flip, &mm(&euler(self.rot), &diag(s)));
         let m = mm(&diag([self.size, self.size, self.size]), &m);
-        let z = -self.depth.min(cam.dist() - 20.0);
-        Aff {
-            m,
-            t: cam.unproject(self.pos, z),
-        }
+        let v = cam.view();
+        let mut t = v.apply(self.place());
+        t[2] = t[2].max(20.0 - cam.dist());
+        Aff { m: if cam.straight() { m } else { mm(&v.m, &m) }, t }
     }
 
     /// Bone transforms in model space.
@@ -2804,10 +2926,10 @@ impl Object3D {
         }
         if self.anatomy.active(){
             let world=self.anatomy.world(self,cam);
-            return (1..16).filter_map(|i|{
+            return (1..self.anatomy.count()).filter_map(|i|{
                 let a=world[i].apply(self.anatomy.point(i));
-                let b=world[i].apply(self.anatomy.point(crate::anatomy::END[i]));
-                Some((i,cam.project(a)?,cam.project(lerp(a,b,0.82))?))
+                let b=world[i].apply(self.anatomy.tip(i));
+                Some((self.anatomy.joint(i),cam.project(a)?,cam.project(lerp(a,b,0.82))?))
             }).collect()
         }
         let Some(t) = self.template() else {
@@ -2854,6 +2976,18 @@ impl Object3D {
 
     /// Applies a rotation given in sheet space (x right, y down, z away from the viewer) to a bone.
     pub fn rotate_joint_world(&mut self, i: usize, m: &M3, cam: &Camera) {
+        // Parts drawn apart have their own joints.
+        let own=self.anatomy.free();
+        if let Some(w)=self.solid().filter(|_|own||i>=crate::solid::pieces::FIRST).and_then(|s|s.carrier(self,cam,i)){
+            let r=orthonormalize(&mm(&mm(&inverse(&w),&mm(m,&w)),&euler(self.joint(i))));
+            return self.set_joint(i,to_euler(&r))
+        }
+        if own{
+            let Some((b,false))=crate::anatomy::unslot(i).filter(|b|b.0>0&&b.0<self.anatomy.count()) else{return};
+            let w=self.anatomy.world(self,cam)[self.anatomy.parent(b)].m;
+            let r=orthonormalize(&mm(&mm(&inverse(&w),&mm(m,&w)),&euler(self.joint(i))));
+            return self.set_joint(i,to_euler(&r))
+        }
         let Some(t) = self.template() else { return };
         let Some(bd) = t.bones.get(i) else { return };
         let w=if self.anatomy.active() && i<16 {
@@ -2874,10 +3008,11 @@ impl Object3D {
         if let Some((a,b))=self.solid().and_then(|s|s.bone(self,cam,i)){
             return (len(sub(b,a))>0.0001).then(||(a,normalize(sub(b,a))))
         }
-        if self.anatomy.active() && i<16{
+        if self.anatomy.active() && (i<16||self.anatomy.free()){
+            let i=if self.anatomy.free(){crate::anatomy::unslot(i).filter(|b|!b.1&&b.0<self.anatomy.count())?.0}else{i};
             let w=self.anatomy.world(self,cam)[i];
             let a=w.apply(self.anatomy.point(i));
-            let b=w.apply(self.anatomy.point(crate::anatomy::END[i]));
+            let b=w.apply(self.anatomy.tip(i));
             return (len(sub(b,a))>0.0001).then(||(a,normalize(sub(b,a))))
         }
         let t = self.template()?;
@@ -3168,7 +3303,7 @@ fn sphere_dir(fwd: V3, right: V3, up: V3, az: f32, el: f32) -> V3 {
 }
 
 fn screen_span(scene: &Scene, wp: &WPart) -> f32 {
-    let k = scene.cam.dist() / (scene.cam.dist() + wp.c[2]).max(1.0);
+    let k = scene.cam.scale(wp.c[2]);
     (wp.hi[0] - wp.lo[0]).max(wp.hi[1] - wp.lo[1]) * k
 }
 
@@ -3271,7 +3406,7 @@ fn dot_stroke(scene: &Scene, gi: usize, frame: (V3, V3, V3), az: f32, el: f32, r
 }
 
 fn draw_face(out: &mut Vec<Stroke>, scene: &Scene, base: usize, t: &Template, o: &Object3D) {
-    let f = &o.face;
+    let f = &crate::mouth::face(o);
     let w = (o.width * 0.8).max(0.8);
     let thin = (o.width * 0.55).max(0.6);
     if let Some(d) = t.eyes {
@@ -3441,8 +3576,8 @@ pub fn face_ink(o:&Object3D)->crate::sketch::Lines{
     o.rot=[0.;3];o.stretch=[1.;3];o.joints.fill([0.;3]);
     o.pos=[480.,270.];o.depth=0.;o.size=100.;o.link=None;o.ink.clear();
     // The mouth is drawn closed: opening it is part of the pose.
-    o.face.mouth_open=0.;
-    let cam=Camera{focal_mm:4000.,horizon:270.,show_horizon:false};
+    o.face.mouth_open=0.;o.say=0;
+    let cam=Camera{focal_mm:4000.,horizon:270.,..Default::default()};
     let Some(parts)=o.pose(&cam) else{return vec![]};
     let scene=Scene{parts:parts.iter().collect(),cam,eye:cam.eye()};
     let mut out=vec![];
@@ -3478,8 +3613,11 @@ fn generate(objs: &[Object3D], only: Option<usize>, cam: &Camera) -> Vec<Stroke>
         let start=out.len();
         if !o.ink.is_empty(){
             out.extend(crate::paint::render(o,cam));
+            let [flats,lips]=crate::mouth::render(o,cam);
+            out.extend(flats);
             let start=out.len();
             out.extend(crate::ink::render(o,cam));
+            out.extend(lips);
             brush_lines(&mut out,start,o.brush);
             continue;
         }
@@ -3542,6 +3680,11 @@ fn draw_marks(out: &mut Vec<Stroke>, scene: &Scene, base: usize, n_parts: usize,
 
 thread_local! {
     static CACHE: RefCell<HashMap<u64, Rc<Vec<Stroke>>>> = RefCell::new(HashMap::new());
+}
+
+/// Changes when the library is loaded again.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
 }
 
 /// Visible outlines of all objects of a drawing, seen by `cam` (cached).
@@ -3614,7 +3757,9 @@ mod tests {
     fn focused_library() {
         assert_eq!(templates().iter().filter(|t|t.category=="Personnages").count(),1);
         for c in ["Formes","Dinosaures"] {
-            assert!(templates().iter().filter(|t| t.category == c).count() >= 3, "{c}");
+            assert!(templates().iter().all(|t| t.category != c), "{c}");
+            // Still there for the films that have them.
+            assert!(shelf().iter().filter(|t| t.category == c).all(|t| find(t.id).is_some()));
         }
     }
 

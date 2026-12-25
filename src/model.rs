@@ -40,6 +40,7 @@ impl Drawing {
     }
 
     /// Everything to paint: object outlines first, then the free strokes.
+    #[cfg(test)]
     pub fn visible_strokes(&self, cam: &crate::obj3d::Camera) -> Vec<Stroke> {
         let mut v: Vec<Stroke> = crate::obj3d::strokes(&self.objects, cam).as_ref().clone();
         v.extend(self.strokes.iter().cloned());
@@ -129,6 +130,19 @@ pub struct Panel {
     /// Camera of this shot: perspective used by the 3D objects.
     #[serde(default)]
     pub camera: crate::obj3d::Camera,
+    /// Upright backdrops, the same for every image of the scene.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decor: Vec<crate::stage::Plane>,
+    /// The colour the scene comes out of, and the one it goes into.
+    #[serde(default, skip_serializing_if = "plain")]
+    pub fades: [Option<crate::haze::Dissolve>; 2],
+    /// A flat screen under everything else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub still: Option<crate::still::Still>,
+}
+
+fn plain(f: &[Option<crate::haze::Dissolve>; 2]) -> bool {
+    *f == [None; 2]
 }
 
 impl Panel {
@@ -141,7 +155,10 @@ impl Panel {
             duration: 2.0,
             sketch: Drawing::default(),
             frames: Vec::new(),
-            camera: crate::obj3d::Camera::default(),
+            camera: crate::obj3d::Camera::stage(),
+            decor: Vec::new(),
+            fades: [None; 2],
+            still: None,
         }
     }
 
@@ -181,6 +198,8 @@ pub struct Shot {
     pub frame: Option<usize>,
     /// Image `.0` out of `.1` on the way to the next case.
     pub way: Option<(u32, u32)>,
+    /// Image `.0` out of `.1` of the case, when a backdrop moves in it or a colour covers it.
+    pub tick: Option<(u32, u32)>,
 }
 
 impl Project {
@@ -200,7 +219,17 @@ impl Project {
     pub fn animatic_sequence(&self) -> Vec<Shot> {
         let mut seq = Vec::new();
         for (i, p) in self.panels.iter().enumerate() {
-            self.case_shots(i, p.planned_images(self.fps), &mut seq);
+            let (from, n) = (seq.len(), p.planned_images(self.fps));
+            if p.frames.is_empty() {
+                self.case_shots(i, n, &mut seq);
+                self.number(i, &mut seq[from..]);
+                continue;
+            }
+            // Already animated: its images, the last one staying until the planned end.
+            seq.extend(self.scene_sequence(i));
+            let last = seq[seq.len() - 1];
+            seq.resize(seq.len().max(from + n as usize), last);
+            self.number(i, &mut seq[from..]);
         }
         seq
     }
@@ -211,9 +240,16 @@ impl Project {
             && self
                 .panels
                 .get(panel + 1)
-                .is_some_and(|next| crate::motion::moves(&self.panels[panel].sketch, &next.sketch));
+                .is_some_and(|next| {
+                    let (a, b) = (&self.panels[panel], next);
+                    let view = |c: &crate::obj3d::Camera| (c.yaw, c.pitch, c.shift, c.zoom);
+                    crate::motion::moves(&a.sketch, &b.sketch)
+                        // the camera alone may travel, around the same models
+                        || view(&a.camera) != view(&b.camera)
+                            && crate::motion::pair(&a.sketch.objects, &b.sketch.objects).iter().any(|k| k.is_some())
+                });
         for k in 0..n {
-            seq.push(Shot { panel, frame: None, way: moving.then_some((k, n)) });
+            seq.push(Shot { panel, frame: None, way: moving.then_some((k, n)), tick: None });
         }
     }
 
@@ -232,11 +268,44 @@ impl Project {
                         panel,
                         frame: Some(fi),
                         way: None,
+                        tick: None,
                     });
                 }
             }
         }
+        self.number(panel, &mut seq);
         seq
+    }
+    /// The images of a case where a backdrop moves, or of a fade, are all different.
+    fn number(&self, panel: usize, shots: &mut [Shot]) {
+        let n = shots.len() as u32;
+        let moving = self.panels[panel].decor.iter().any(|p| p.moves());
+        for (k, s) in shots.iter_mut().enumerate() {
+            let tick = (k as u32, n);
+            s.tick = (moving || self.veil(panel, tick).is_some()).then_some(tick);
+        }
+    }
+    /// The colour laid over an image of a case: whole on the first image when the scene comes
+    /// out of it, whole on the last one when it goes into it.
+    fn veil(&self, panel: usize, (k, n): (u32, u32)) -> Option<[u8; 4]> {
+        // A single image has no time to fade.
+        if n < 2 { return None }
+        let fades = &self.panels.get(panel)?.fades;
+        let cover = |f: &Option<crate::haze::Dissolve>, from: u32| {
+            let f = f.as_ref()?;
+            let long = ((f.secs * self.fps as f32).round() as u32).clamp(1, n - 1);
+            let a = ((1. - from as f32 / long as f32) * 255.).round();
+            (a > 0.).then_some([f.color[0], f.color[1], f.color[2], a as u8])
+        };
+        match (cover(&fades[0], k), cover(&fades[1], (n - 1).saturating_sub(k))) {
+            (Some(a), Some(b)) => Some(crate::haze::over(b, a)),
+            (a, b) => a.or(b),
+        }
+    }
+    /// The same, as a sheet of colour over the whole picture.
+    pub fn veil_for(&self, shot: Shot) -> Option<Stroke> {
+        let color = self.veil(shot.panel, shot.tick?)?;
+        Some(Stroke { pts: vec![[0., 0.], [CANVAS_W, 0.], [CANVAS_W, CANVAS_H], [0., CANVAS_H]], color, width: -1. })
     }
 
     /// The whole film: animated scenes, and sketches for scenes not animated yet.
@@ -247,13 +316,40 @@ impl Project {
     }
 
     pub fn camera_for(&self, shot: Shot) -> crate::obj3d::Camera {
-        let mut c = self.panels.get(shot.panel).map(|p| p.camera).unwrap_or_default();
-        if let (Some((k, n)), Some(next)) = (shot.way, self.panels.get(shot.panel + 1)) {
-            let t = k as f32 / n as f32;
-            c.focal_mm += (next.camera.focal_mm - c.focal_mm) * t;
-            c.horizon += (next.camera.horizon - c.horizon) * t;
+        let c = self.panels.get(shot.panel).map(|p| p.camera).unwrap_or_default();
+        match (shot.way, self.panels.get(shot.panel + 1)) {
+            (Some((k, n)), Some(next)) if k > 0 => c.mix(&next.camera, k as f32 / n as f32),
+            _ => c,
         }
-        c
+    }
+
+    pub fn decor_for(&self, shot: Shot) -> Cow<'_, [crate::stage::Plane]> {
+        self.decor_at(shot.panel, shot.tick)
+    }
+    /// The backdrops of a case at one of its images: where they have slid to since they are
+    /// there (they go on from one case to the next).
+    pub fn decor_at(&self, panel: usize, tick: Option<(u32, u32)>) -> Cow<'_, [crate::stage::Plane]> {
+        let Some(p) = self.panels.get(panel) else { return Cow::Borrowed(&[]) };
+        let fps = self.fps.max(1) as f32;
+        let now = |q: &crate::stage::Plane| {
+            let mut shift = [0f32; 2];
+            let mut add = |v: [f32; 2], images: u32| for k in 0..2 { shift[k] += v[k] * images as f32 / fps; };
+            for before in self.panels[..panel].iter().rev() {
+                let Some(same) = before.decor.iter().find(|d| d.id == q.id) else { break };
+                add(same.scroll, if before.frames.is_empty() { before.planned_images(self.fps) } else { before.animated_images() });
+            }
+            if let Some((k, _)) = tick { add(q.scroll, k); }
+            crate::stage::Now { shift }
+        };
+        let list: Vec<_> = p.decor.iter().map(now).collect();
+        if list.iter().all(|n| n.shift == [0.; 2]) { return Cow::Borrowed(&p.decor) }
+        Cow::Owned(p.decor.iter().zip(list).map(|(d, now)| crate::stage::Plane { now, ..d.clone() }).collect())
+    }
+    /// The same, at an image of the animated scene.
+    pub fn decor_of(&self, panel: usize, frame: usize) -> Cow<'_, [crate::stage::Plane]> {
+        let tick = self.panels.get(panel).filter(|p| p.decor.iter().any(|d| d.moves()) && frame < p.frames.len())
+            .map(|p| (p.frames[..frame].iter().map(|f| f.hold.max(1)).sum(), p.animated_images()));
+        self.decor_at(panel, tick)
     }
 
     pub fn drawing_for(&self, shot: Shot) -> Option<Cow<'_, Drawing>> {

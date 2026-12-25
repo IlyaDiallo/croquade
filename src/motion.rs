@@ -79,6 +79,7 @@ pub fn between(a:&Object3D,b:&Object3D,t:f32,arc:f32)->Object3D{
     let mut o=a.clone();
     o.pos=[mix(a.pos[0],b.pos[0],t),mix(a.pos[1],b.pos[1],t)-4.*t*(1.-t)*arc];
     o.depth=mix(a.depth,b.depth,t);
+    o.grounded=a.grounded&&b.grounded&&arc==0.;
     o.size=grow(a.size,b.size,t);
     for k in 0..3{
         o.rot[k]=turn(a.rot[k],b.rot[k],t);
@@ -98,6 +99,13 @@ pub fn between(a:&Object3D,b:&Object3D,t:f32,arc:f32)->Object3D{
     };
     for k in 0..4{o.color[k]=mix(a.color[k] as f32,b.color[k] as f32,t).round() as u8;}
     o.width=mix(a.width,b.width,t);
+    // A sound begins half way, like the pose of a drawn mouth.
+    o.say=if t<0.5{a.say}else{b.say};
+    // Between two poses on the ground, bending the legs must not lift the feet.
+    if a.grounded&&b.grounded{
+        use crate::stage::foot;
+        if let (Some(p),Some(q),Some(f))=(foot(a),foot(b),foot(&o)){o.pos[1]+=mix(p,q,t)-4.*t*(1.-t)*arc-f;}
+    }
     o
 }
 #[derive(Clone,Copy)]
@@ -129,7 +137,7 @@ pub fn on_the_way(a:&Drawing,b:&Drawing,t:f32,rhythm:usize,arc:f32)->Drawing{
 fn blend(a:&Drawing,b:&Drawing,m:&Motion,pairs:&[Option<usize>],strokes:Vec<Stroke>,t:f32)->Drawing{
     let objects=a.objects.iter().zip(pairs).map(|(o,p)|match p{
         // Only what travels follows the curve.
-        Some(p)=>{let q=&b.objects[*p];between(o,q,t,if dist2(o.pos,q.pos)>1.{m.arc}else{0.})}
+        Some(p)=>{let q=&b.objects[*p];between(o,q,t,if (o.pos[0]-q.pos[0]).hypot(o.depth-q.depth)>1.||dist2(o.pos,q.pos)>1.{m.arc}else{0.})}
         None=>o.clone()
     }).collect();
     Drawing{strokes,objects}
@@ -151,36 +159,42 @@ pub fn moves(a:&Drawing,b:&Drawing)->bool{
 
 /// How a model is placed, apart from what it looks like.
 #[derive(Clone,PartialEq)]
-pub struct Pose{pos:[f32;2],depth:f32,size:f32,rot:V3,stretch:V3,joints:Vec<V3>,face:Face}
+pub struct Pose{pos:[f32;2],depth:f32,grounded:bool,size:f32,rot:V3,stretch:V3,joints:Vec<V3>,face:Face,folded:bool,say:u8}
 impl Pose{
     pub fn of(o:&Object3D)->Self{
-        Self{pos:o.pos,depth:o.depth,size:o.size,rot:o.rot,stretch:o.stretch,joints:o.joints.clone(),face:o.face}
+        Self{pos:o.pos,depth:o.depth,grounded:o.grounded,size:o.size,rot:o.rot,stretch:o.stretch,joints:o.joints.clone(),face:o.face,folded:o.folded,say:o.say}
     }
 }
 /// Gives a model the same change as the one that led from `a` to `b`.
 pub fn carry(a:&Pose,b:&Pose,o:&mut Object3D){
     for k in 0..2{o.pos[k]+=b.pos[k]-a.pos[k];}
     o.depth+=b.depth-a.depth;
+    if a.grounded!=b.grounded{o.grounded=b.grounded;}
+    if a.folded!=b.folded{o.folded=b.folded;}
     if a.size>0.{o.size=(o.size*b.size/a.size).clamp(5.,2000.);}
     for k in 0..3{
         o.rot[k]=turn(0.,o.rot[k]+b.rot[k]-a.rot[k],1.);
         if a.stretch[k]>0.{o.stretch[k]*=b.stretch[k]/a.stretch[k];}
     }
-    for i in 0..a.joints.len().min(b.joints.len()).min(o.joints.len()){
-        if a.joints[i]==b.joints[i]{continue}
-        let d=mm(&euler(b.joints[i]),&transpose(&euler(a.joints[i])));
-        o.joints[i]=to_euler(&orthonormalize(&mm(&d,&euler(o.joints[i]))));
+    // The joints of parts drawn apart are only written once they have moved.
+    let joint=|p:&Pose,i:usize|p.joints.get(i).copied().unwrap_or([0.;3]);
+    for i in 0..a.joints.len().max(b.joints.len()){
+        let (p,q)=(joint(a,i),joint(b,i));
+        if p==q{continue}
+        let d=mm(&euler(q),&transpose(&euler(p)));
+        o.set_joint(i,to_euler(&orthonormalize(&mm(&d,&euler(o.joint(i))))));
     }
     if a.face!=b.face{o.face=b.face;}
+    if a.say!=b.say{o.say=b.say;}
 }
 /// Same shape, colours and lines as `src`, without moving.
 pub fn wear(o:&mut Object3D,src:&Object3D){
-    let skeleton=o.template==src.template&&o.anatomy.kind==src.anatomy.kind;
+    let skeleton=o.template==src.template&&o.anatomy.alike(&src.anatomy);
     let mut n=src.clone();
-    n.uid=o.uid;n.pos=o.pos;n.depth=o.depth;n.rot=o.rot;n.face=o.face;
+    n.uid=o.uid;n.pos=o.pos;n.depth=o.depth;n.grounded=o.grounded;n.rot=o.rot;n.face=o.face;n.folded=o.folded;n.say=o.say;
     n.stretch=[o.stretch[0],o.stretch[1],src.stretch[2]];
     // A redrawn model is measured afresh: keep its size only when it is comparable.
-    if skeleton{n.size=o.size;n.joints=o.joints.clone();}else{n.joints.fill([0.;3]);}
+    if skeleton{n.size=o.size;n.joints=o.joints.clone();crate::solid::pieces::tidy(&mut n.joints,src.anatomy.kind==3,o.side.as_ref(),src.side.as_ref());}else{n.joints.fill([0.;3]);}
     *o=n;
 }
 /// Changes the look of one model everywhere in the film; tells how many images changed.
@@ -221,7 +235,7 @@ impl Snapshot{
                     .unwrap_or_else(||Arc::new(f.clone()))
             }).collect();
             let head=Panel{title:panel.title.clone(),action:panel.action.clone(),dialogue:panel.dialogue.clone(),shot:panel.shot,
-                duration:panel.duration,sketch:Drawing::default(),frames:vec![],camera:panel.camera};
+                duration:panel.duration,sketch:Drawing::default(),frames:vec![],camera:panel.camera,decor:panel.decor.clone(),fades:panel.fades,still:panel.still.clone()};
             PanelState{head,sketch,frames}
         }).collect();
         Self{name:p.name.clone(),fps:p.fps,flow:(p.flow,p.rhythm,p.arc),panels}
@@ -248,6 +262,10 @@ pub struct Look{
     marks:Vec<SurfaceMark>,
     #[serde(default)]
     shape:Vec<Aff>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pieces:Vec<crate::solid::pieces::Piece>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    mouth:Option<crate::mouth::Mouth>,
 }
 fn objects(p:&mut Project)->impl Iterator<Item=&mut Object3D>{
     p.panels.iter_mut().flat_map(|p|std::iter::once(&mut p.sketch).chain(p.frames.iter_mut().map(|f|&mut f.drawing))).flat_map(|d|&mut d.objects)
@@ -256,12 +274,13 @@ pub fn fold(p:&Project)->Project{
     let mut p=p.clone();
     let mut looks:Vec<(u64,Look)>=vec![];
     for o in objects(&mut p){
-        if o.ink.is_empty()&&o.marks.is_empty(){continue}
+        if o.ink.is_empty()&&o.marks.is_empty()&&o.mouth.is_none(){continue}
         let mut h=Mix(0);
         heavy(o,&mut h);
         let key=h.finish();
         let look=Look{ink:std::mem::take(&mut o.ink),profile:std::mem::take(&mut o.profile),link:o.link.take(),paint:std::mem::take(&mut o.paint),
-            marks:std::mem::take(&mut o.marks),shape:std::mem::take(&mut o.shape)};
+            marks:std::mem::take(&mut o.marks),shape:std::mem::take(&mut o.shape),
+            pieces:o.side.as_mut().map(|s|std::mem::take(&mut s.pieces)).unwrap_or_default(),mouth:o.mouth.take()};
         let at=looks.iter().position(|l|l.0==key&&l.1==look).unwrap_or_else(||{looks.push((key,look));looks.len()-1});
         o.look=Some(at as u32);
     }
@@ -273,7 +292,8 @@ pub fn unfold(p:&mut Project)->Result<(),String>{
     for o in objects(p){
         let Some(i)=o.look.take() else{continue};
         let l=looks.get(i as usize).ok_or("un modèle manque dans le fichier")?.clone();
-        o.ink=l.ink;o.profile=l.profile;o.link=l.link;o.paint=l.paint;o.marks=l.marks;o.shape=l.shape;
+        o.ink=l.ink;o.profile=l.profile;o.link=l.link;o.paint=l.paint;o.marks=l.marks;o.shape=l.shape;o.mouth=l.mouth;
+        if !l.pieces.is_empty(){o.side.get_or_insert_default().pieces=l.pieces;}
     }
     Ok(())
 }
@@ -293,7 +313,7 @@ impl Hasher for Mix{
     fn write_u8(&mut self,v:u8){self.write_u64(v as u64)}
     fn write_usize(&mut self,v:usize){self.write_u64(v as u64)}
 }
-fn points(l:&[[f32;2]],h:&mut Mix){
+pub fn points(l:&[[f32;2]],h:&mut Mix){
     h.write_usize(l.len());
     for p in l{h.write_u64((p[0].to_bits() as u64)<<32|p[1].to_bits() as u64);}
 }
@@ -303,6 +323,7 @@ pub fn outline(o:&Object3D,h:&mut Mix){
         h.write_usize(lines.len());
         for l in lines{points(l,h);}
     }
+    for p in o.side.iter().flat_map(|s|&s.pieces){p.digest(h);}
     let Some(l)=&o.link else{return h.write_u8(0)};
     (l.scale.to_bits(),l.centre.map(f32::to_bits),l.sideways,l.pieces.len(),l.offsets.len()).hash(h);
     for v in &l.offsets{v.map(f32::to_bits).hash(h);}
@@ -314,12 +335,15 @@ pub fn outline(o:&Object3D,h:&mut Mix){
 fn heavy(o:&Object3D,h:&mut Mix){
     outline(o,h);
     h.write_usize(o.paint.fills.len());
-    for f in &o.paint.fills{(f.color,f.piece,f.line).hash(h);}
+    for f in &o.paint.fills{(f.color,f.piece,f.line,f.texture).hash(h);}
+    h.write_usize(o.paint.textures.len());
+    for t in &o.paint.textures{(t.w,t.h,t.at.map(f32::to_bits),t.size.to_bits(),t.scale.to_bits(),&t.colors,&t.pix).hash(h);}
     h.write_usize(o.paint.strokes.len());
     for s in &o.paint.strokes{
         (s.brush,s.color,s.size.to_bits(),s.free,s.from.to_bits(),s.total.to_bits(),s.pts.len()).hash(h);
         for d in &s.pts{(d.p.map(f32::to_bits),d.piece).hash(h);}
     }
+    if let Some(m)=&o.mouth{m.digest(h);}
     if !o.marks.is_empty()||!o.shape.is_empty(){
         h.write(&serde_json::to_vec(&(&o.marks,&o.shape)).unwrap_or_default());
     }
@@ -328,8 +352,9 @@ fn heavy(o:&Object3D,h:&mut Mix){
 pub fn digest(o:&Object3D,h:&mut Mix){
     heavy(o,h);
     // Listed one by one, so that a new property can't be forgotten here.
-    let Object3D{uid:_,look:_,model_name:_,ink:_,profile:_,link:_,paint:_,marks:_,shape:_,
-        anatomy,brush,depth_zones,roundness,profile_strength,blank_face,style,template,pos,depth,size,rot,stretch,joints,face,color,width,added,edits}=o;
-    h.write(&serde_json::to_vec(&((anatomy,brush,depth_zones,roundness,profile_strength,blank_face,style,template),
+    let places=o.side.as_ref().map(|s|&s.places);
+    let Object3D{uid:_,look:_,model_name:_,ink:_,profile:_,link:_,paint:_,marks:_,shape:_,mouth:_,sheet:_,
+        side:_,folded,say,anatomy,brush,depth_zones,roundness,profile_strength,blank_face,style,template,pos,depth,grounded:_,size,rot,stretch,joints,face,color,width,added,edits}=o;
+    h.write(&serde_json::to_vec(&((places,(folded,say),anatomy,brush,depth_zones,roundness,profile_strength,blank_face,style,template),
         (pos,depth,size,rot,stretch,joints,face),(color,width,added,edits))).unwrap_or_default());
 }

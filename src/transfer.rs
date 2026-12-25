@@ -1,4 +1,4 @@
-// Library models in the 2D → 3D workshop. A model becomes two drawings (one closed
+// Library models in the object workshop. A model becomes two drawings (one closed
 // outline per piece, seen from the front and from the side) that keep a link to the
 // original volumes: retouching an outline bends the volume behind it, and the model
 // keeps its own skeleton.
@@ -331,7 +331,7 @@ pub fn marks_as_paint(o:&Object3D,link:&Link)->crate::paint::Paint{
         Some(crate::paint::PaintStroke{brush:0,color:m.color,size:m.width,free:false,from:0.,total:0.,
             pts:m.pts.iter().map(|q|crate::paint::Dab::new(add(p.center,mv(&on,*q)),piece)).collect()})
     }).collect();
-    crate::paint::Paint{fills:vec![],strokes}
+    crate::paint::Paint{strokes,..Default::default()}
 }
 
 /// Moves a point the way an outline was retouched (mean value coordinates: exact for
@@ -566,14 +566,14 @@ pub fn build(o:&Object3D,link:&Link)->Option<Solid>{
     }).collect();
     let b=parts.iter().flat_map(|p|&p.verts).fold([f32::MAX,f32::MIN,0.],|b,p|[b[0].min(p[0]),b[1].max(p[0]),b[2].max(p[2].abs()*2.)]);
     let unit=unit.max((b[1]-b[0])*0.6).max(b[2]*0.6);
-    Some(Solid{parts,details,pivots,ends:Some(ends),unit:unit/7.65})
+    Some(Solid{parts,details,pivots,ends:Some(ends),unit:unit/7.65,jump:0.16,tips:vec![],extra:vec![],arms:false,base:0,seats:vec![],fold:false})
 }
 
 /// Every model of the library: drawn, rebuilt, and compared with the original.
 #[test]
 fn library_models_survive_the_transfer(){
     let cam=Camera::default();
-    let list:Vec<_>=builtin_templates().iter().filter(|b|templates().iter().any(|t|t.id==b.id)).collect();
+    let list=shelf();
     assert!(list.len()>=11);
     let mut sheet=image::RgbaImage::new(1600,list.len() as u32*270);
     for (row,t) in list.iter().enumerate(){
@@ -622,7 +622,7 @@ fn library_models_survive_the_transfer(){
 #[test]
 fn animals_have_an_adjustable_skeleton(){
     let cam=Camera::default();
-    let animals:Vec<_>=templates().into_iter().filter(|t|t.category=="Dinosaures").collect();
+    let animals:Vec<_>=shelf().into_iter().filter(|t|t.category=="Dinosaures").collect();
     assert!(animals.len()>=5);
     for t in animals{
         let mut o=Object3D::new(t,[480.,270.],[0,0,0,255]);

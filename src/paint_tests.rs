@@ -110,9 +110,9 @@ fn painted_models_keep_their_colours(){
     for (row,id) in ["trex","studio_adulte","chouette","robot","automate"].into_iter().enumerate(){
         let mut pad=SketchPad::blank();
         match id{
-            "chouette"=>pad.start(crate::sketch::owl(),3),
-            "robot"=>pad.start([crate::ink::robot(),vec![]],0),
-            "automate"=>pad.start([crate::anatomy::lantern(),vec![]],1),
+            "chouette"=>pad.start(crate::sketch::owl(),3,false),
+            "robot"=>pad.start([crate::ink::robot(),vec![]],0,false),
+            "automate"=>pad.start([crate::anatomy::lantern(),vec![]],1,false),
             _=>{pad.open(&Object3D::new(obj3d::find(id).unwrap(),[480.,270.],[40,43,56,255]),None);}
         }
         pad.try_brushes();

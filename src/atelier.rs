@@ -60,7 +60,8 @@ pub(super) fn pattern(t:&Template,s:Style)->(Vec<PartDef>,Vec<Seam>){
  let torso=y-h;
  b.ell(1,[0.,y-0.29*torso,0.],[chest,0.53*torso,0.414*m*cloth]);
  b.ell(1,[0.,h+0.26*torso,0.],[waist,0.54*torso,0.33*m*cloth*s.waist]);
- b.ell(0,[0.,hip_y(t),0.],[hip+0.29*m*pants,0.437*torso,0.39*m*pants]);
+ if s.pants==0{b.ell(0,[0.,hip_y(t)-0.01*torso,0.],[hip+0.215*m,0.475*torso,0.35*m]);}
+ else{b.ell(0,[0.,hip_y(t),0.],[hip+0.29*m*pants,0.437*torso,0.39*m*pants]);}
  for x in [-1.,1.]{
  b.ell_rot(1,[x*w*0.59,y-0.033,0.],[w*0.61,0.234*m.sqrt(),0.255*m],rot_z(-x*0.175));
  if s.pants!=0{
@@ -113,6 +114,14 @@ pub(super) fn pattern(t:&Template,s:Style)->(Vec<PartDef>,Vec<Seam>){
  b.ell_rot(j,lerp(a,z,0.76),[r*0.73,l*0.38,r*0.78],frame_y(d,Z));
  let f=if covered{f}else{0.};
  let rad=if f>0.{r*loose*1.06}else{0.001};
+ if !arm&&k==0&&s.pants==0{
+ // Bare legs: the side of the hip and the buttock, then the inside of the thigh up to the
+ // crotch. They turn with the thigh, in the place of the trouser leg.
+ let side=x*(a[0].abs()-0.02);
+ b.ell_rot(j,[side,a[1]-0.15*l,0.055],[r*1.02,l*0.36,r*1.17],rot_z(x*0.05));
+ b.ell_rot(j,[x*(a[0].abs()-0.7*r),a[1]-0.27*l,0.01],[r*0.66,l*0.27,r*0.86],rot_z(x*0.16));
+ continue
+ }
  b.ell_rot(j,lerp(a,z,f*0.43),[rad,l*f*0.49+rad*0.25,rad*1.06],frame_y(d,Z));
  b.ell_rot(j,lerp(a,z,f*0.8),[rad*0.87,l*f*0.36+rad*0.22,rad*0.94],frame_y(d,Z));
  if f>0. && end*2.<=k as f32+1.{
@@ -207,4 +216,27 @@ fn jaws_open_independently(){
  assert!(open[p].c[1]>shut[p].c[1]+4.);
  assert_eq!(open[0].c,shut[0].c);
  }
+}
+
+/// The hips of the mannequin, at rest and in the poses that show them most.
+#[test]
+#[ignore]
+fn hips_picture(){
+ let t=find("studio_adulte").unwrap();
+ let mut sheet=image::RgbaImage::new(2000,1000);
+ for (i,(yaw,l,r)) in [(0.,[0.;3],[0.;3]),(0.7,[0.;3],[0.;3]),(1.57,[0.;3],[0.;3]),(3.14,[0.;3],[0.;3]),(0.13,[0.,0.,0.45],[0.,0.,-0.45]),
+  (0.,[0.;3],[0.;3]),(0.9,[-0.7,0.,0.],[0.5,0.,0.]),(1.57,[-0.7,0.,0.],[0.5,0.,0.]),(0.7,[-1.4,0.,0.2],[-1.4,0.,-0.2]),(0.5,[0.,0.,0.8],[0.;3])].into_iter().enumerate(){
+  let mut o=Object3D::new(t,[480.,150.],[40,36,49,255]);
+  o.size=100.;o.width=2.4;o.rot=[yaw,0.,0.];
+  o.set_joint(10,l);o.set_joint(13,r);
+  if i==5{
+   let (views,link)=crate::transfer::draw(&o).unwrap();
+   o.ink=views[0].iter().map(|l|l.iter().map(|p|link.model(0,*p)).collect()).collect();
+   o.profile=views[1].clone();o.link=Some(link);
+  }
+  let d=crate::model::Drawing{strokes:vec![],objects:vec![o]};
+  let tile=crate::export::render_image(&d,&Camera::default(),960);
+  image::imageops::overlay(&mut sheet,&image::imageops::crop_imm(&tile,280,20,400,500).to_image(),(i%5) as i64*400,(i/5) as i64*500);
+ }
+ sheet.save("shots/hanches.png").unwrap();
 }
